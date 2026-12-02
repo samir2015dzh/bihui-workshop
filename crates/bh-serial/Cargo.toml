@@ -1,0 +1,19 @@
+[package]
+name = "bh-serial"
+description = "写字机/绘图仪串口通信与固件协议引擎（Grbl / Marlin / K_AT / EBB 及虚拟调试通道）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serialport = { version = "4.10", default-features = false }
+regex = "1.11"
+thiserror.workspace = true
+
+[[bin]]
+name = "list-ports"
+path = "src/bin/list-ports.rs"
+
+[dev-dependencies]
+proptest.workspace = true

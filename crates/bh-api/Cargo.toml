@@ -1,0 +1,23 @@
+[package]
+name = "bh-api"
+description = "笔绘工坊本地 HTTP 自动化接口（127.0.0.1:8899），支持画布元素读写、批量排版与撤销重做"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+bh-config = { path = "../bh-config" }
+bh-formula = { path = "../bh-formula" }
+bh-image = { path = "../bh-image" }
+bh-layout = { path = "../bh-layout" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json.workspace = true
+tiny_http = "0.12"
+
+[dev-dependencies]
+bh-gcode = { path = "../bh-gcode" }
+bh-gfont = { path = "../bh-gfont" }
+bh-serial = { path = "../bh-serial" }
+proptest.workspace = true

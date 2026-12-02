@@ -1,0 +1,30 @@
+# Rust / Cargo build outputs
+/target/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+**/*.rs.bk
+*.pdb
+
+# Packaged desktop binaries & runtime logs
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.log
+/logs/
+/app/logs/
+
+# Local user fonts & optional runtime font header key (never commit keys)
+gfont.key
+*.key
+.env
+.env.*
+/app/gcodeFonts/
+
+# Editor / OS / local tooling files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.claude/

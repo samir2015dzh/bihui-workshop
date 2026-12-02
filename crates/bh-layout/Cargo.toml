@@ -1,0 +1,22 @@
+[package]
+name = "bh-layout"
+description = "多模式手写排版引擎：文本框、Excel 表格、流程图、数学公式、笔记、文字与格子页签及坐标系变换"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bh-config = { path = "../bh-config" }
+bh-formula = { path = "../bh-formula" }
+bh-gcode = { path = "../bh-gcode" }
+bh-gfont = { path = "../bh-gfont" }
+bh-svg = { path = "../bh-svg" }
+serde.workspace = true
+serde_json.workspace = true
+unicode-properties = { version = "0.1.3", default-features = false, features = ["general-category"] }
+
+[dev-dependencies]
+bh-excel = { path = "../bh-excel" }
+bh-serial = { path = "../bh-serial" }
+proptest.workspace = true

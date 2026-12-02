@@ -1,0 +1,14 @@
+[package]
+name = "bh-formula"
+description = "公式：LaTeX 子集 → TeX 式数学排版（Cambria Math 的 OpenType MATH 表）→ 轮廓折线（毫米）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ttf-parser = "0.25.1"
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,35 @@
+[package]
+name = "bh-app"
+description = "笔绘工坊桌面端（Tauri v2 + Web Canvas 现代工作台界面，集成全部排版/图像/矢量页签、本地 HTTP 接口与串口控制）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+bh-api = { path = "../bh-api" }
+bh-config = { path = "../bh-config" }
+bh-dxf = { path = "../bh-dxf" }
+bh-excel = { path = "../bh-excel" }
+bh-formula = { path = "../bh-formula" }
+bh-gcode = { path = "../bh-gcode" }
+bh-gfont = { path = "../bh-gfont" }
+bh-image = { path = "../bh-image" }
+bh-layout = { path = "../bh-layout" }
+bh-serial = { path = "../bh-serial" }
+bh-svg = { path = "../bh-svg" }
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+rfd = "0.15"
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

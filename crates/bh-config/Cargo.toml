@@ -1,0 +1,16 @@
+[package]
+name = "bh-config"
+description = "笔绘工坊机器档案、全局配置、页签参数与模板数据模型及 ZIP 备份还原"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

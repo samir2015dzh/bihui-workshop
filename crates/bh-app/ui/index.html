@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-white-paper="false">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>笔绘工坊</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部工作室导航栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-lockup">
+          <span class="brand-badge" id="brand-icon"></span>
+          <span class="brand-name">笔绘工坊</span>
+          <span class="brand-tag">Rust Studio</span>
+        </div>
+
+        <nav class="menubar" aria-label="主菜单">
+          <div class="menu-wrap" data-menu="file">
+            <button class="menu-trigger" type="button">文件</button>
+            <div class="menu-dropdown">
+              <button class="menu-item" id="menu-new-tpl" type="button">
+                <span>新建空白画布</span><kbd>Ctrl+N</kbd>
+              </button>
+              <button class="menu-item" id="menu-open-file" type="button">
+                <span>打开（按当前页签）...</span><kbd>Ctrl+O</kbd>
+              </button>
+              <button class="menu-item" id="menu-save-word" type="button">
+                <span>保存文字页文档 (.word)</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-open-tpl" type="button">
+                <span>打开排版模板 (.json)</span>
+              </button>
+              <button class="menu-item" id="menu-save-tpl" type="button">
+                <span>保存排版模板</span><kbd>Ctrl+S</kbd>
+              </button>
+              <button class="menu-item" id="menu-save-tpl-as" type="button">
+                <span>模板另存为 (.json)...</span><kbd>Ctrl+Shift+S</kbd>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-load-bg" type="button">
+                <span>导入页面底图 / PDF</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-clear-bg" type="button">
+                <span>清除页面底图</span><span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-export-dialog" type="button">
+                <span>导出……（G-code / 图片 / 多份）</span><kbd>Ctrl+Shift+E</kbd>
+              </button>
+              <button class="menu-item" id="menu-export-gcode" type="button">
+                <span>快速导出当前页 G-code</span><kbd>Ctrl+E</kbd>
+              </button>
+              <button class="menu-item" id="menu-export-all-gcode" type="button">
+                <span>快速导出全部页 G-code</span><span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-sd-files" type="button">
+                <span>SD卡文件（Marlin）</span><span></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="menu-wrap" data-menu="settings">
+            <button class="menu-trigger" type="button">设置</button>
+            <div class="menu-dropdown">
+              <button class="menu-item" id="menu-open-axes" type="button">
+                <span>坐标系与原点方向</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-open-fontset" type="button">
+                <span>手写间距与随机抖动</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-open-firmware" type="button">
+                <span>机器固件与速度参数</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-open-app-prefs" type="button">
+                <span>软件显示与图像识别参数</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-fw-params" type="button">
+                <span>读写机器固件参数（连机）</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-open-macros" type="button">
+                <span>起止 G-code 与快捷宏</span><span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-font-mgr" type="button">
+                <span>字体管理（导入 / 删除 .gfont）</span><span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-export-settings" type="button">
+                <span>导出软件设置 (.zip)</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-import-settings" type="button">
+                <span>导入软件设置 (.zip)</span><span></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="menu-wrap" data-menu="tools">
+            <button class="menu-trigger" type="button">工具</button>
+            <div class="menu-dropdown">
+              <button class="menu-item" id="menu-path-viewer" type="button">
+                <span>实时路径查看器（黑底监控）</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-stepper-calc" type="button">
+                <span>步进参数计算工具（皮带 / 丝杆）</span><span></span>
+              </button>
+              <button class="menu-item" id="menu-font-convert" type="button">
+                <span>字体格式转换工具 (SHP / 旧版)</span><span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-auto-sleep" type="button">
+                <span>计划任务：完成后释放电机</span><span class="menu-check" id="chk-auto-sleep"></span>
+              </button>
+              <button class="menu-item" id="menu-auto-shutdown" type="button">
+                <span>计划任务：完成后关闭电脑</span><span class="menu-check" id="chk-auto-shutdown"></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" id="menu-hide-tray" type="button">
+                <span>隐藏主窗口至系统托盘</span><span></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="menu-wrap" data-menu="appearance">
+            <button class="menu-trigger" type="button">外观</button>
+            <div class="menu-dropdown">
+              <button class="menu-item" id="menu-theme-light" type="button">
+                <span>浅色宣纸主题</span><span class="menu-check" id="chk-light">✓</span>
+              </button>
+              <button class="menu-item" id="menu-theme-dark" type="button">
+                <span>深色玄墨主题</span><span class="menu-check" id="chk-dark"></span>
+              </button>
+              <button class="menu-item" id="menu-toggle-white-paper" type="button">
+                <span>深色下保持白纸预览</span><span class="menu-check" id="chk-white-paper"></span>
+              </button>
+              <div class="menu-sep"></div>
+              <div class="menu-caption">工作室主题色</div>
+              <div class="swatch-row" id="accent-swatches">
+                <button class="swatch-dot active" data-accent="#2b59c3" style="--sw:#2b59c3;" title="靛青蓝" type="button"></button>
+                <button class="swatch-dot" data-accent="#0d8a7b" style="--sw:#0d8a7b;" title="松石青" type="button"></button>
+                <button class="swatch-dot" data-accent="#c2512d" style="--sw:#c2512d;" title="朱砂赭" type="button"></button>
+                <button class="swatch-dot" data-accent="#684ce6" style="--sw:#684ce6;" title="藤萝紫" type="button"></button>
+                <button class="swatch-dot" data-accent="#9b6b24" style="--sw:#9b6b24;" title="泥金褐" type="button"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="menu-wrap" data-menu="help">
+            <button class="menu-trigger" type="button">帮助</button>
+            <div class="menu-dropdown">
+              <button class="menu-item" id="menu-shortcuts" type="button">
+                <span>快捷键与画布手势指南</span><kbd>?</kbd>
+              </button>
+              <button class="menu-item" id="menu-about" type="button">
+                <span>关于笔绘工坊 (Rust 原生版)</span><span></span>
+              </button>
+            </div>
+          </div>
+        </nav>
+      </div>
+
+      <div class="topbar-center">
+        <div class="doc-pill" id="doc-pill" title="当前工作文档与自动保存状态">
+          <span class="doc-dot"></span>
+          <span class="doc-title" id="doc-title">未命名画布</span>
+          <span class="doc-sep">/</span>
+          <span class="doc-sub" id="doc-sub">自由排版</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="conn-pill" id="top-conn-pill" title="当前串口连接状态">
+          <span class="dot"></span>
+          <span id="top-conn-text">未连接</span>
+        </div>
+
+        <button class="top-icon-btn" id="btn-hide-tray" title="隐藏窗口至系统托盘" type="button"></button>
+        <button class="top-icon-btn" id="btn-theme-toggle" title="切换浅色 / 深色主题" type="button"></button>
+
+        <div class="panel-toggles">
+          <button class="top-icon-btn active" id="btn-toggle-left" title="展开/收起左侧参数栏 (快捷键 [ )" type="button"></button>
+          <button class="top-icon-btn active" id="btn-toggle-right" title="展开/收起右侧设备栏 (快捷键 ] )" type="button"></button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 主工作区：模式导航轨 | 可折叠参数栏 | 120Hz 阻尼画布 | 可折叠设备与书写栏 -->
+    <main class="workspace-main">
+      <aside class="mode-rail" id="mode-rail" aria-label="功能模式切换">
+        <div class="rail-active-pill" id="rail-active-pill"></div>
+        <div class="rail-items" id="rail-items"></div>
+      </aside>
+
+      <section class="side-panel" id="side-panel">
+        <div class="side-inner">
+          <div class="side-head">
+            <div class="side-head-title-wrap">
+              <span class="side-title" id="side-mode-title">自由排版画布</span>
+              <span class="side-subtitle" id="side-mode-desc">多元素混排与真迹微调</span>
+            </div>
+            <div class="side-head-actions">
+              <button class="btn btn-sm" id="btn-pdf-page" style="display:none;" type="button">PDF 选页</button>
+              <button class="btn btn-sm btn-tonal" id="btn-refresh-preview" title="重新计算并刷新当前刀路预览" type="button">
+                <span id="ico-refresh-preview"></span>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+          <div class="side-body" id="side-body"></div>
+        </div>
+      </section>
+
+      <section class="stage-wrap" id="stage-wrap">
+        <!-- 外部 G-code 预览提示横幅 -->
+        <div class="ext-banner" id="ext-gcode-banner">
+          <span class="ext-badge">外部刀路预览</span>
+          <span id="ext-gcode-name">workshop.gcode</span>
+          <button class="btn btn-xs btn-primary" id="btn-banner-clear-ext" type="button">返回画布排版</button>
+        </div>
+
+        <!-- 自由排版页顶部毛玻璃快捷编辑条 -->
+        <div class="floating-bar floating-top" id="excel-floating-bar">
+          <button class="tool-btn" id="tb-undo" title="撤销 (Ctrl+Z)" type="button"></button>
+          <button class="tool-btn" id="tb-redo" title="重做 (Ctrl+Y)" type="button"></button>
+          <span class="bar-sep"></span>
+          <button class="tool-btn" id="tb-edit" title="编辑选中元素内容 (双击元素)" type="button"></button>
+          <button class="tool-btn" id="tb-cut" title="剪切选中元素 (Ctrl+X)" type="button"></button>
+          <button class="tool-btn" id="tb-copy" title="复制选中元素 (Ctrl+C)" type="button"></button>
+          <button class="tool-btn" id="tb-paste" title="粘贴元素 (Ctrl+V)" type="button"></button>
+          <button class="tool-btn" id="tb-dup" title="快速克隆副本 (Ctrl+D)" type="button"></button>
+          <span class="bar-sep"></span>
+          <button class="tool-btn icon-only" id="tb-front" title="置于顶层" type="button"></button>
+          <button class="tool-btn icon-only" id="tb-back" title="置于底层" type="button"></button>
+          <button class="tool-btn" id="tb-lock" title="锁定 / 解锁元素位置" type="button"></button>
+          <button class="tool-btn danger" id="tb-del" title="删除选中元素 (Delete)" type="button"></button>
+        </div>
+
+        <canvas id="stage-canvas"></canvas>
+        <textarea id="word-ime-input" class="word-ime-hidden" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="文字页画布直接输入"></textarea>
+        <div class="canvas-hud" id="canvas-hud"></div>
+        <div class="ctx-menu" id="stage-ctx-menu"></div>
+
+        <!-- 虚拟走刀动画模拟控制条 -->
+        <div class="sim-bar" id="sim-bar">
+          <button class="tool-btn primary-pill" id="sim-play" title="播放 / 暂停走刀动画 (空格)" type="button"></button>
+          <input type="range" class="sim-slider" id="sim-scrub" min="0" max="1000" value="0" />
+          <span class="sim-readout" id="sim-readout">0%</span>
+          <div class="seg-mini" id="sim-speeds">
+            <button class="seg-mini-btn" data-spd="1" type="button">1x</button>
+            <button class="seg-mini-btn active" data-spd="4" type="button">4x</button>
+            <button class="seg-mini-btn" data-spd="16" type="button">16x</button>
+            <button class="seg-mini-btn" data-spd="48" type="button">48x</button>
+          </div>
+          <label class="sim-chk" title="显示抬笔空移 G0 虚线轨迹">
+            <input type="checkbox" id="sim-travel" checked />
+            <span>空移轨迹</span>
+          </label>
+          <button class="tool-btn icon-only" id="sim-close" title="退出走刀模拟" type="button"></button>
+        </div>
+
+        <!-- 底部毛玻璃视图与仿真控制条 -->
+        <div class="floating-bar floating-bottom">
+          <button class="tool-btn icon-only" id="vb-zoom-out" title="缩小视图" type="button"></button>
+          <button class="zoom-readout" id="vb-zoom-label" title="点击重置为 100% 比例" type="button">100%</button>
+          <button class="tool-btn icon-only" id="vb-zoom-in" title="放大视图" type="button"></button>
+          <span class="bar-sep"></span>
+          <button class="tool-btn active" id="vb-fit" title="窗口缩放时自动居中适应纸张" type="button"></button>
+          <button class="tool-btn" id="vb-rot90" title="顺时针旋转 90°（旋转的是实际书写内容，不只是视图）" type="button"></button>
+          <button class="tool-btn" id="vb-rot180" title="旋转 180°（旋转的是实际书写内容，不只是视图）" type="button"></button>
+          <button class="tool-btn active" id="vb-rulers" title="显示 / 隐藏毫米标尺" type="button"></button>
+          <button class="tool-btn" id="vb-grid" title="显示 / 隐藏 10mm 网格" type="button"></button>
+          <span class="bar-sep"></span>
+          <button class="tool-btn accent-text" id="vb-sim" title="开启虚拟笔尖走刀动画预览 (快捷键 P)" type="button"></button>
+          <span class="bar-sep" id="vb-page-sep" style="display:none;"></span>
+          <div class="pager-box" id="vb-pager" style="display:none;">
+            <button class="tool-btn icon-only" id="vb-prev-page" title="上一页" type="button"></button>
+            <input class="pager-input" id="vb-page-input" type="number" min="1" value="1" title="输入页码回车跳转" />
+            <span class="pager-text" id="vb-page-text">/ 1</span>
+            <button class="tool-btn icon-only" id="vb-next-page" title="下一页" type="button"></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧可折叠设备控制与书写任务栏 -->
+      <aside class="device-panel" id="device-panel">
+        <div class="device-inner">
+          <div class="device-scroll">
+            <!-- 1. 设备连接卡 -->
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-ico" id="ico-dev-cpu"></span>
+                  <span id="dev-machine-label">默认写字机</span>
+                </div>
+                <button class="btn btn-xs" id="btn-manage-machine" type="button">切换机型</button>
+              </div>
+              <div class="field-row">
+                <label class="inline-lbl">端口</label>
+                <select id="dev-port-select" style="flex:1;"></select>
+                <button class="btn btn-sm icon-square" id="btn-refresh-ports" title="刷新可用端口列表（仅枚举名称，绝不主动打开端口）" type="button"></button>
+              </div>
+              <div class="field-row">
+                <label class="inline-lbl">速率</label>
+                <select id="dev-baud-select" style="flex:1;">
+                  <option value="115200" selected>115200 bps</option>
+                  <option value="250000">250000 bps</option>
+                  <option value="9600">9600 bps</option>
+                  <option value="__custom__">自定义…</option>
+                </select>
+                <button class="btn btn-primary btn-sm" id="btn-connect" style="min-width:74px;" type="button">连接</button>
+              </div>
+              <div class="status-note" id="dev-status-line">未连接（可选 MOCK 端口离线演练）</div>
+            </div>
+
+            <!-- 2. 手动点动与笔控卡（防误触布局：关电机独立移出十字方向盘，K_AT 自动隐藏） -->
+            <div class="card" id="manual-jog-card">
+              <div class="card-head">
+                <span>手动控制</span>
+                <div class="step-pills" id="jog-step-pills" title="每次点动移动距离 (mm)">
+                  <button class="step-pill" data-step="0.1" type="button">0.1</button>
+                  <button class="step-pill active" data-step="1" type="button">1</button>
+                  <button class="step-pill" data-step="5" type="button">5</button>
+                  <button class="step-pill" data-step="10" type="button">10</button>
+                  <button class="step-pill" data-step="50" type="button">50</button>
+                  <button class="step-pill" data-step="100" type="button">100</button>
+                  <input id="jog-step" type="number" min="0.01" step="0.1" value="1" style="width:54px;padding:2px 4px;font-size:11.5px;" title="自定义点动距离 (mm)；连机后也可用键盘方向键点动" />
+                  <span class="step-unit">mm</span>
+                </div>
+              </div>
+
+              <div class="jog-pad">
+                <button class="jog-btn corner" data-sact="penUp" title="舵机/步进抬笔" type="button">
+                  <span class="j-ico" data-jico="penUp"></span><span>抬笔</span>
+                </button>
+                <button class="jog-btn axis" data-jog="0,1" title="向 Y+ 移动" type="button">
+                  <span class="j-ico" data-jico="arrowUp"></span><span>Y+</span>
+                </button>
+                <button class="jog-btn corner" data-sact="penDown" title="舵机/步进落笔" type="button">
+                  <span class="j-ico" data-jico="penDown"></span><span>落笔</span>
+                </button>
+
+                <button class="jog-btn axis" data-jog="-1,0" title="向 X- 移动" type="button">
+                  <span class="j-ico" data-jico="arrowLeft"></span><span>X-</span>
+                </button>
+                <button class="jog-btn center-home" data-sact="goHome" title="快速回到当前工作零点 (0, 0)" type="button">
+                  <span class="j-ico" data-jico="home"></span><span>回零点</span>
+                </button>
+                <button class="jog-btn axis" data-jog="1,0" title="向 X+ 移动" type="button">
+                  <span class="j-ico" data-jico="arrowRight"></span><span>X+</span>
+                </button>
+
+                <button class="jog-btn corner" data-sact="setZero" title="将当前笔尖位置设为工作零点" type="button">
+                  <span class="j-ico" data-jico="target"></span><span>设零点</span>
+                </button>
+                <button class="jog-btn axis" data-jog="0,-1" title="向 Y- 移动" type="button">
+                  <span class="j-ico" data-jico="arrowDown"></span><span>Y-</span>
+                </button>
+                <button class="jog-btn corner" id="btn-quick-sim" title="在画布上播放走刀预览动画" type="button">
+                  <span class="j-ico" data-jico="routePlay"></span><span>走刀预览</span>
+                </button>
+              </div>
+
+              <div class="field-row z-jog-row">
+                <span class="inline-lbl">Z 轴微调</span>
+                <button class="btn btn-xs" id="btn-jog-zpos" title="Z+ 抬升 (发送 -zJogStepp)" type="button">Z+</button>
+                <button class="btn btn-xs" id="btn-jog-zneg" title="Z- 下压 (发送 +zJogStepp)" type="button">Z-</button>
+                <span class="inline-lbl" style="margin-left:auto;">步长</span>
+                <input id="z-jog-step" type="number" min="0.05" step="0.1" value="1" style="width:58px;padding:3px 5px;font-size:11.5px;" title="Z 轴单次点动步长 (mm)" />
+                <span class="step-unit">mm</span>
+              </div>
+
+              <div class="equal-row-4">
+                <button class="btn btn-xs" data-sact="homing" data-hide-ebb="1" title="执行机械限位归零 ($H / G28)" type="button">归零</button>
+                <button class="btn btn-xs" data-sact="reset" data-hide-ebb="1" title="控制器软复位" type="button">软复位</button>
+                <button class="btn btn-xs" data-sact="unlock" data-hide-ebb="1" title="解除限位或警报锁定 ($X)" type="button">解锁</button>
+                <button class="btn btn-xs btn-warn-subtle" data-sact="sleep" title="释放步进电机锁止力矩，便于手推调笔" type="button">关电机</button>
+              </div>
+              <div class="equal-row">
+                <button class="btn btn-xs" data-macro="1" type="button">快捷宏 1</button>
+                <button class="btn btn-xs" data-macro="2" type="button">快捷宏 2</button>
+                <button class="btn btn-xs" data-macro="3" type="button">快捷宏 3</button>
+              </div>
+            </div>
+
+            <!-- 3. 刀路统计与导出卡 -->
+            <div class="card">
+              <div class="card-head">
+                <span>刀路统计与文件</span>
+                <button class="btn btn-xs btn-tonal" id="btn-open-export-modal" type="button">高级导出…</button>
+              </div>
+              <div class="stat-grid">
+                <div class="stat-box">
+                  <div class="k">笔画段 / 节点</div>
+                  <div class="v" id="st-paths">0 / 0</div>
+                </div>
+                <div class="stat-box">
+                  <div class="k">落笔书写总长</div>
+                  <div class="v" id="st-len">0.0 mm</div>
+                </div>
+              </div>
+              <div class="stat-box" style="padding:5px 8px;">
+                <div class="k">刀路范围（最大 X × 最大 Y）</div>
+                <div class="v" id="st-bbox" style="font-size:12px;">0.0 × 0.0 mm</div>
+              </div>
+              <div class="equal-row-2">
+                <button class="btn btn-sm" id="btn-export-gcode" type="button">导出 G-code</button>
+                <button class="btn btn-sm" id="btn-export-all" type="button">导出全部页</button>
+              </div>
+              <div class="equal-row-2">
+                <button class="btn btn-sm" id="btn-open-ext-gcode" type="button">加载外部 G-code</button>
+                <button class="btn btn-sm" id="btn-clear-ext-gcode" disabled type="button">恢复画布刀路</button>
+              </div>
+            </div>
+
+            <!-- 3.5 多页/多文件书写队列卡 -->
+            <div class="card" id="queue-card">
+              <div class="card-head">
+                <span class="card-title-group">
+                  <span class="card-ico" id="ico-queue"></span>
+                  <span>书写队列 (<span id="queue-count">0</span>)</span>
+                </span>
+                <button class="btn btn-xs btn-primary" id="btn-queue-start" type="button">启动队列</button>
+              </div>
+              <div class="equal-row-4">
+                <button class="btn btn-xs" id="btn-q-cur" title="将当前页加入书写队列" type="button">+当前页</button>
+                <button class="btn btn-xs" id="btn-q-all" title="将全部页加入书写队列" type="button">+全部页</button>
+                <button class="btn btn-xs" id="btn-q-range" title="输入页码范围（如 1~5、8）加入队列" type="button">+范围页</button>
+                <button class="btn btn-xs" id="btn-q-dir" title="递归扫描文件夹内 .gcode 加入队列" type="button">+文件夹</button>
+              </div>
+              <div class="queue-list" id="queue-list" tabindex="0" title="勾选后可按 Delete 移除">
+                <div class="queue-empty">暂无队列项（支持多页连写与 K_AT 自动换纸）</div>
+              </div>
+              <div class="field-row" style="gap:4px;">
+                <input id="queue-copies-in" type="number" min="1" max="999" value="1" style="width:52px;padding:3px 5px;font-size:11.5px;" title="勾选条目（未勾选则全部）的重复份数" />
+                <button class="btn btn-xs" id="btn-q-setcopies" type="button">设份数</button>
+                <button class="btn btn-xs" id="btn-q-del" style="margin-left:auto;" type="button">移除</button>
+                <button class="btn btn-xs" id="btn-q-clear" type="button">清空</button>
+              </div>
+            </div>
+
+            <!-- 4. 可折叠串口监控台 -->
+            <div class="card console-card" id="console-card">
+              <button class="console-toggle" id="btn-toggle-console" type="button">
+                <span class="card-title-group">
+                  <span class="card-ico" id="ico-terminal"></span>
+                  <span>指令监控台</span>
+                </span>
+                <span class="console-meta">
+                  <span id="api-badge">API :8899</span>
+                  <span class="chev" id="ico-console-chev"></span>
+                </span>
+              </button>
+              <div class="console-body" id="console-body">
+                <div class="console-log" id="serial-log">就绪。</div>
+                <div class="field-row">
+                  <input type="text" id="raw-gcode-input" placeholder="输入 G-code 指令回车发送..." />
+                  <button class="btn btn-sm" id="btn-send-raw" type="button">发送</button>
+                  <button class="btn btn-sm" id="btn-clear-console" title="清空命令监控日志" type="button">清空</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 底部常驻「开始书写」任务舱 -->
+          <div class="write-dock" id="write-dock">
+            <div class="dock-head">
+              <span class="dock-title">书写任务控制</span>
+              <div style="display:inline-flex;align-items:center;gap:6px;">
+                <button class="btn btn-xs" id="btn-dock-viewer" title="打开独立黑底实时路径查看器" type="button">路径查看</button>
+                <span class="dock-pct" id="dock-pct">0%</span>
+              </div>
+            </div>
+            <div class="dock-times">
+              <span id="dock-eta">预计用时 00:00:00</span>
+              <span id="dock-elapsed">已用时 00:00:00</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="dock-progress"></div>
+            </div>
+            <button class="btn btn-primary btn-write-main" id="btn-start-write" disabled type="button">
+              <span id="ico-write-play"></span>
+              <span>开始书写</span>
+            </button>
+            <div class="equal-row-2">
+              <button class="btn btn-sm" id="btn-pause-write" disabled type="button">暂停 / 继续</button>
+              <button class="btn btn-sm btn-danger" id="btn-stop-write" disabled type="button">紧急终止</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 底部状态栏 -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="status-pill" id="status-selection" style="display:none;"></span>
+        <span class="status-coords" id="status-coords">X —   Y —</span>
+        <span class="status-sep"></span>
+        <span id="status-info">就绪</span>
+      </div>
+      <div class="status-right">
+        <span id="status-fw" style="display:none;"></span>
+        <span class="status-sep" id="status-fw-sep" style="display:none;"></span>
+        <span id="status-hints">单击选中 / 双击编辑 / 磁吸对齐(按住 Alt 临时关闭) / 方向键微调 / Ctrl+滚轮缩放 / P 走刀模拟</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 弹簧过渡模态弹窗容器 -->
+  <div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal-card" id="modal-card">
+      <div class="modal-head">
+        <span id="modal-title">对话框</span>
+        <button class="tool-btn icon-only" id="modal-close" title="关闭 (Esc)" type="button"></button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot" id="modal-foot"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

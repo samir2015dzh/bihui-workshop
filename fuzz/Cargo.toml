@@ -1,0 +1,61 @@
+[package]
+name = "bh-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+bh-dxf = { path = "../crates/bh-dxf" }
+bh-excel = { path = "../crates/bh-excel" }
+bh-formula = { path = "../crates/bh-formula" }
+bh-gfont = { path = "../crates/bh-gfont" }
+bh-image = { path = "../crates/bh-image" }
+bh-serial = { path = "../crates/bh-serial" }
+bh-svg = { path = "../crates/bh-svg" }
+
+[[bin]]
+name = "fuzz_excel"
+path = "fuzz_targets/fuzz_excel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_svg"
+path = "fuzz_targets/fuzz_svg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dxf"
+path = "fuzz_targets/fuzz_dxf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_formula"
+path = "fuzz_targets/fuzz_formula.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gfont"
+path = "fuzz_targets/fuzz_gfont.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_serial"
+path = "fuzz_targets/fuzz_serial.rs"
+test = false
+doc = false
+bench = false

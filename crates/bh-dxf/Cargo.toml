@@ -1,0 +1,18 @@
+[package]
+name = "bh-dxf"
+description = "纯 Rust CAD DXF 解析器（ASCII/Binary DXF），支持图元展开与毫米刀路生成"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bh-gcode = { path = "../bh-gcode" }
+bh-svg = { path = "../bh-svg" }
+encoding_rs = "0.8"
+thiserror.workspace = true
+
+[dev-dependencies]
+bh-serial = { path = "../bh-serial" }
+proptest.workspace = true
+serde_json.workspace = true

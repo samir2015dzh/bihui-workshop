@@ -1,0 +1,20 @@
+[package]
+name = "bh-image"
+description = "笔绘工坊图像页签与纯 Rust PDF 渲染：波浪图、单线字细化、边缘轮廓、实心填充排线、灰度点阵、交叉素描及 PDF 转光栅"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bh-gcode = { path = "../bh-gcode" }
+bh-serial = { path = "../bh-serial" }
+bh-svg = { path = "../bh-svg" }
+hayro = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
