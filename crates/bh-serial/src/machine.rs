@@ -16,6 +16,9 @@ use crate::settings::{AppSettings, FirmwareSettings};
 use crate::streamer::Streamer;
 use crate::transport::Transport;
 
+/// 「保存到 SD 卡」固件没能建文件时提示的开头。
+pub const SD_OPEN_FAILED: &str = "SD 卡上没能建这个文件";
+
 /// 一台机器。
 pub struct Machine {
     pub controller: Controller,
@@ -50,7 +53,7 @@ impl Machine {
         Self::new(dialect, AppSettings::default(), dialect.default_firmware())
     }
 
-    /// `a.b(String, int)`：装上已打开的传输，打开成功就通知控制器
+    /// 装上已打开的传输，打开成功就通知控制器
     /// （Grbl/EBB 发 `0x18`，Marlin/K_AT 发 `M115`；EBB 接着写固件设置）。
     /// 返回是否打开。
     pub fn connect(&mut self, transport: Box<dyn Transport>, port_name: &str, baud: i32, now: i64) -> bool {
@@ -65,7 +68,7 @@ impl Machine {
         ok
     }
 
-    /// `a.c()`：关串口并通知控制器（总会广播「断开连接」）。
+    /// 关串口并通知控制器（总会广播「断开连接」）。
     pub fn disconnect(&mut self) {
         self.port.close();
         self.controller.on_port_closed();
@@ -85,11 +88,36 @@ impl Machine {
     }
 
     /// 处理一行应答（不经过串口，测试或回放日志用）。
+    ///
+    /// 保存到 SD 卡时固件没能建文件，提示以 [`SD_OPEN_FAILED`] 开头（桌面端据此把剩下的文件也取消）。
     pub fn handle_line(&mut self, line: &str, now: i64) {
         self.collect();
+        // 保存到 SD 卡时固件没能打开文件（文件名太长、没插卡、卡坏）：它不进「存文件」状态，
+        // 后面发过去的每一行都会被当场执行，机器开始乱动。一看到就停下，不再往下发
+        if self.sd_upload.is_some() {
+            let l = line.to_ascii_lowercase();
+            if l.contains("open failed") || l.contains("no sd card") || l.contains("sd init fail") || l.contains("no media") {
+                if let Some(mut st) = self.sd_upload.take() {
+                    st.detach();
+                }
+                self.sd_upload_finished = false;
+                self.out.push(Event::Alert(format!(
+                    "{SD_OPEN_FAILED}（固件回：{}），已停止保存，没有把内容发过去。检查 SD 卡，或把文件名改成 8 位以内的英文数字。",
+                    line.trim()
+                )));
+            }
+        }
         let was_reading_settings = self.controller.is_reading_settings();
         self.controller.handle_line(&mut self.port, line);
         for ev in self.controller.take_events() {
+            // Grbl 写参数时某一行回 `error:N`（不是 Idle 时回 error:8、填了负数回 error:4）：这行不会再有 ok，
+            // 临时队列要当它应答过了，不然永远写不完，书写、点动全被「正在写入固件参数」拦住
+            if matches!(ev, Event::Error(_)) {
+                for s in &mut self.aux {
+                    s.ack_error(&mut self.controller, &mut self.port, now);
+                }
+                self.aux.retain(|s| !s.is_detached());
+            }
             let dispatch = match ev {
                 Event::ResponseOk => !was_reading_settings,
                 Event::Resend(_) => true,
@@ -163,7 +191,11 @@ impl Machine {
                 if !ok {
                     return false;
                 }
-                (s.apply_lines(), false)
+                // `$N=` 只在机器停着（Idle）时收，还在走就回 error:8、没写进去。
+                // 先发一行 `G4 P0`：它的 ok 要等前面的动作全走完才回，后面的设置就一定是在停着的时候到
+                let mut l = vec!["G4 P0".to_string()];
+                l.extend(s.apply_lines());
+                (l, false)
             }
             FirmwareSettings::Ebb(s) => {
                 if !self.port.is_open() {
@@ -197,7 +229,8 @@ impl Machine {
     pub fn start_sd_upload(&mut self, name: &str, gcode: &str, now: i64) -> bool {
         if self.controller.dialect != Dialect::Marlin
             || !self.port.is_open()
-            || self.streamer.is_running()
+            || self.streamer.is_busy()
+            || !self.aux.is_empty()
             || self.sd_upload.is_some()
         {
             return false;
@@ -229,7 +262,7 @@ impl Machine {
 
     /// 中途取消上传：不再发剩下的行，补一个 `M29` 让固件关闭文件。
     ///
-    /// （标准 取消时调的是 `h.g()`，会把抬笔、回原点两行也写进正在保存的文件里，这里不照搬。）
+    /// （原实现取消时会把抬笔、回原点两行也写进正在保存的文件里，这里不照搬。）
     pub fn cancel_sd_upload(&mut self) -> bool {
         let Some(mut st) = self.sd_upload.take() else { return false };
         st.detach();
@@ -268,16 +301,38 @@ impl Machine {
     ///
     /// 要求已连接、主队列没在跑、没有别的临时队列在跑；值必须是有限数。
     pub fn write_grbl_params(&mut self, values: &[(i32, f32)], now: i64) -> Result<Vec<String>, &'static str> {
+        self.write_grbl(values, None, now)
+    }
+
+    /// 同上，但先等机器把手上的动作走完（`G4 P0` 的应答要等停下才来）：还在走的时候写参数会回 error:8。
+    pub fn write_grbl_params_settled(&mut self, values: &[(i32, f32)], now: i64) -> Result<Vec<String>, &'static str> {
+        self.write_grbl(values, Some("G4 P0"), now)
+    }
+
+    fn write_grbl(&mut self, values: &[(i32, f32)], first: Option<&str>, now: i64) -> Result<Vec<String>, &'static str> {
         let FirmwareSettings::Grbl(gs) = &self.controller.firmware else {
             return Err("当前不是 Grbl 固件");
         };
         if values.iter().any(|(_, v)| !v.is_finite()) {
             return Err("参数值必须是数字");
         }
-        let lines: Vec<String> = values
-            .iter()
-            .filter(|(id, v)| *id >= 0 && gs.kv.get(id) != Some(v))
-            .map(|(id, v)| format!("${id}={}", crate::javafmt::java_float(*v)))
+        // 改过的每轴步数、最大速度、加速度（$100～$122）不能是 0 或负数
+        if values.iter().any(|(id, v)| matches!(id, 100..=102 | 110..=112 | 120..=122) && gs.kv.get(id) != Some(v) && !(*v > 0.0 && *v <= 1e6)) {
+            return Err("步数、速度、加速度要大于 0（不超过 1000000）");
+        }
+        // Grbl 的 $ 参数没有负数（开关、掩码、时间、距离都是非负的）；两个界面都按这个拦，这里再兜一层
+        if values.iter().any(|(id, v)| gs.kv.get(id) != Some(v) && !(0.0..=1e7).contains(v)) {
+            return Err("固件参数不能是负数，也不能超过 10000000");
+        }
+        let lines: Vec<String> = first
+            .map(str::to_string)
+            .into_iter()
+            .chain(
+                values
+                    .iter()
+                    .filter(|(id, v)| *id >= 0 && gs.kv.get(id) != Some(v))
+                    .map(|(id, v)| format!("${id}={}", crate::javafmt::g_float(*v))),
+            )
             .collect();
         self.run_param_lines(&lines, now)?;
         Ok(lines)
@@ -302,8 +357,22 @@ impl Machine {
         if steps_per_unit.iter().chain(&velocity).chain(&acc).any(|v| !v.is_finite()) {
             return Err("参数值必须是数字");
         }
-        let f = crate::javafmt::java_float;
-        let group = |m: i32, v: [f32; 4]| format!("M{m} X{} Y{} Z{} E{}", f(v[0]), f(v[1]), f(v[2]), f(v[3]));
+        // 还没从机器读到这一组（还是初值 0）就不许写：不然没改的轴也按 0 写进 EEPROM，机器走不动
+        let unread = |new: &[f32; 4], old: &[f32; 4]| new != old && old[..3].iter().all(|v| *v == 0.0);
+        if unread(&steps_per_unit, &ms.steps_per_unit) || unread(&velocity, &ms.velocity) || unread(&acc, &ms.acc) {
+            return Err("还没读到机器的参数，先点「读取」再改");
+        }
+        // 改过的值不能是 0 或负数：存进 EEPROM 后机器走不动或反着走（没改的照机器原值，不管）
+        let bad = |new: &[f32; 4], old: &[f32; 4]| new.iter().zip(old).any(|(n, o)| n != o && !(*n > 0.0 && *n <= 1e6));
+        if bad(&steps_per_unit, &ms.steps_per_unit) || bad(&velocity, &ms.velocity) || bad(&acc, &ms.acc) {
+            return Err("步数、速度、加速度要大于 0（不超过 1000000）");
+        }
+        let f = crate::javafmt::g_float;
+        // 机器没报 E（没有挤出机、E 一直是 0）就不写 E
+        let group = |m: i32, v: [f32; 4]| {
+            let e = if v[3] == 0.0 { String::new() } else { format!(" E{}", f(v[3])) };
+            format!("M{m} X{} Y{} Z{}{e}", f(v[0]), f(v[1]), f(v[2]))
+        };
         let mut lines = Vec::new();
         if steps_per_unit != ms.steps_per_unit {
             lines.push(group(92, steps_per_unit));
@@ -323,7 +392,12 @@ impl Machine {
 
     /// Marlin「恢复出厂设置」：`M502`、`M500`（都不立即刷出）、`M501`（刷出并回读）。
     pub fn marlin_factory_reset(&mut self) -> bool {
-        if self.controller.dialect != Dialect::Marlin || !self.port.is_open() {
+        if self.controller.dialect != Dialect::Marlin
+            || !self.port.is_open()
+            || self.streamer.is_busy()
+            || !self.aux.is_empty()
+            || self.sd_upload.is_some()
+        {
             return false;
         }
         self.controller.send(&mut self.port, crate::commands::marlin::FACTORY_RESET, false);
@@ -331,6 +405,14 @@ impl Machine {
         self.controller.send(&mut self.port, crate::commands::marlin::LOAD_EEPROM, true);
         self.collect();
         true
+    }
+
+    /// 急停：写参数的临时队列不要了（复位以后不会再有它的 ok）。
+    pub fn drop_aux(&mut self) {
+        for s in &mut self.aux {
+            s.detach();
+        }
+        self.aux.clear();
     }
 
     /// 写参数的临时队列还在发。
@@ -355,7 +437,7 @@ impl Machine {
         if !self.port.is_open() || !self.controller.is_connected() {
             return Err("写字机未连接");
         }
-        if self.streamer.is_running() || self.sd_upload.is_some() {
+        if self.streamer.is_busy() || self.sd_upload.is_some() {
             return Err("正在书写或保存到 SD 卡，请先结束");
         }
         if !self.aux.is_empty() {
@@ -378,7 +460,7 @@ impl Machine {
 
     // ---- 主发送队列的便捷入口 ----
 
-    /// 装入一段 G-code 并开始发送（`h.a(String)` + `h.e()`）。
+    /// 装入一段 G-code 并开始发送。
     pub fn stream_text(&mut self, text: &str, now: i64) {
         self.streamer.load_text(&self.controller, text);
         self.streamer
@@ -386,14 +468,14 @@ impl Machine {
         self.collect();
     }
 
-    /// 暂停/继续（`h.f()`）。
+    /// 暂停/继续。
     pub fn toggle_pause(&mut self, now: i64) {
         self.streamer
             .toggle_pause(&mut self.controller, &mut self.port, now);
         self.collect();
     }
 
-    /// 停止（`g.j()` → `h.g()`）。
+    /// 停止。
     pub fn stop(&mut self, now: i64) {
         self.streamer.stop(&mut self.controller, &mut self.port, now);
         self.collect();

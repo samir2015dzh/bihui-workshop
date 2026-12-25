@@ -4,10 +4,63 @@
 pub const MOVE: u8 = 0;
 pub const LINE: u8 = 1;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// 一条路径是什么。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SrcKind {
+    /// 没有来源信息（外部 G-code、图片、SVG 等）。
+    #[default]
+    Unknown,
+    /// 文字。
+    Text,
+    /// 标点和符号。
+    Punct,
+    /// 画板图形、流程图。
+    Graphic,
+    Formula,
+    /// 表格边框。
+    Border,
+}
+
+/// 路径的来源：哪个元素、哪个格子、第几个字。只随路径一起带着走，不影响坐标和输出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Src {
+    /// 画布元素下标；不是画布页时为 [`Src::NONE`]。
+    pub el: u32,
+    /// 表格里的格子号（行 × 列数 + 列）；不是表格为 0。
+    pub cell: u32,
+    /// 元素（或格子）文字里的第几个字符（UTF-16 下标）；不是文字时是第几条线。
+    pub ch: u32,
+    pub kind: SrcKind,
+}
+
+impl Src {
+    pub const NONE: u32 = u32::MAX;
+
+    pub fn new(kind: SrcKind, ch: usize) -> Src {
+        Src { el: Src::NONE, cell: 0, ch: ch as u32, kind }
+    }
+}
+
+impl Default for Src {
+    fn default() -> Self {
+        Src { el: Src::NONE, cell: 0, ch: Src::NONE, kind: SrcKind::Unknown }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Path {
     pub coords: Vec<f32>,
     pub types: Vec<u8>,
+    /// 来源信息（比较两条路径是否相同时不看它）。
+    pub src: Src,
+    /// 连笔连出来的点的下标，预览时标红用。
+    pub joins: Vec<u32>,
+}
+
+impl PartialEq for Path {
+    fn eq(&self, o: &Path) -> bool {
+        self.coords == o.coords && self.types == o.types
+    }
 }
 
 impl Path {
@@ -83,6 +136,11 @@ impl Path {
         if at < self.types.len() {
             self.types[at] = LINE;
         }
+    }
+
+    /// 用同样的来源开一条空路径（逐点重建时用）。
+    pub fn like(&self) -> Path {
+        Path { src: self.src, ..Path::default() }
     }
 
     /// 遍历点：(类型, x, y)。

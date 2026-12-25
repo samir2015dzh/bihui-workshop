@@ -12,6 +12,7 @@ pub mod export;
 pub mod format;
 pub mod import;
 pub mod model;
+mod numfmt;
 pub mod text_extract;
 pub mod xls;
 pub mod xlsx;

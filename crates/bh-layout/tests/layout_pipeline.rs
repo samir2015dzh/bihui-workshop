@@ -81,6 +81,7 @@ fn layout_page_and_batch_sheet_export_end_to_end() {
         offset_y: 0.0,
         start_gcode: String::new(),
         end_gcode: String::new(),
+        tip: None,
     };
     let dialect = Dialect::Grbl(GrblSettings { pen_type: GrblPenType::Servo, laser_s: 1000, ..Default::default() });
     let orig_data = vec![

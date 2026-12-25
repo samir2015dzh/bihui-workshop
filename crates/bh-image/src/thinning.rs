@@ -44,66 +44,188 @@ pub fn binarize(img: &RasterCanvas, threshold: u8) -> Vec<u8> {
     bin
 }
 
+/// 这个像素在第 `pass` 个子迭代里该不该删（Zhang-Suen 的判定条件，只看 3×3 邻域）。
+#[inline]
+fn deletable(bin: &[u8], w: usize, idx: usize, pass: usize) -> bool {
+    let p2 = bin[idx - w];
+    let p3 = bin[idx - w + 1];
+    let p4 = bin[idx + 1];
+    let p5 = bin[idx + w + 1];
+    let p6 = bin[idx + w];
+    let p7 = bin[idx + w - 1];
+    let p8 = bin[idx - 1];
+    let p9 = bin[idx - w - 1];
+
+    let b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+    if !(2..=6).contains(&b) {
+        return false;
+    }
+    let a = u8::from(p2 == 0 && p3 == 1)
+        + u8::from(p3 == 0 && p4 == 1)
+        + u8::from(p4 == 0 && p5 == 1)
+        + u8::from(p5 == 0 && p6 == 1)
+        + u8::from(p6 == 0 && p7 == 1)
+        + u8::from(p7 == 0 && p8 == 1)
+        + u8::from(p8 == 0 && p9 == 1)
+        + u8::from(p9 == 0 && p2 == 1);
+    if a != 1 {
+        return false;
+    }
+    if pass == 0 {
+        (p2 * p4 * p6 == 0) && (p4 * p6 * p8 == 0)
+    } else {
+        (p2 * p4 * p8 == 0) && (p2 * p6 * p8 == 0)
+    }
+}
+
 /// Zhang-Suen 双子迭代形态学细化，输出单像素宽 8 连通骨架。
+///
+/// 只认 `0`/`1`。每个子迭代只复查「上次查过以后邻域里有像素被删」的点：一个点删不删只看它的
+/// 3×3 邻域，邻域没变结论就不会变，所以和每轮扫整张图的结果一模一样，大图快得多。
+///
+/// 偶数直径的小圆点、2×2 的小块会被 Zhang-Suen 整个删光（句号、i 上的点就这么丢了），
+/// 细化完再看一遍原图：哪块墨迹一个骨架点都没剩，就在它中间补一个点。
 pub fn zhang_suen_skeleton(w: usize, h: usize, bin: &mut [u8]) {
     if w < 3 || h < 3 {
         return;
     }
-    let mut to_clear = Vec::with_capacity(1024);
-    loop {
-        let mut changed = false;
-        for pass in 0..2 {
-            to_clear.clear();
-            for y in 1..h - 1 {
-                let row = y * w;
-                for x in 1..w - 1 {
-                    let idx = row + x;
-                    if bin[idx] == 0 {
-                        continue;
-                    }
-                    let p2 = bin[idx - w];
-                    let p3 = bin[idx - w + 1];
-                    let p4 = bin[idx + 1];
-                    let p5 = bin[idx + w + 1];
-                    let p6 = bin[idx + w];
-                    let p7 = bin[idx + w - 1];
-                    let p8 = bin[idx - 1];
-                    let p9 = bin[idx - w - 1];
+    let orig = bin.to_vec();
+    // 待查点的下标平常用 u32 存（一张 4000×4000 的大图，两份待查表要少占上百 MB），
+    // 图大到 u32 装不下时才用 usize
+    if w * h <= u32::MAX as usize {
+        thin_with::<u32>(w, h, bin);
+    } else {
+        thin_with::<usize>(w, h, bin);
+    }
+    keep_lost_dots(w, h, &orig, bin);
+}
 
-                    let b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
-                    if !(2..=6).contains(&b) {
-                        continue;
-                    }
-                    let a = u8::from(p2 == 0 && p3 == 1)
-                        + u8::from(p3 == 0 && p4 == 1)
-                        + u8::from(p4 == 0 && p5 == 1)
-                        + u8::from(p5 == 0 && p6 == 1)
-                        + u8::from(p6 == 0 && p7 == 1)
-                        + u8::from(p7 == 0 && p8 == 1)
-                        + u8::from(p8 == 0 && p9 == 1)
-                        + u8::from(p9 == 0 && p2 == 1);
-                    if a != 1 {
-                        continue;
-                    }
-                    let cond = if pass == 0 {
-                        (p2 * p4 * p6 == 0) && (p4 * p6 * p8 == 0)
-                    } else {
-                        (p2 * p4 * p8 == 0) && (p2 * p6 * p8 == 0)
-                    };
-                    if cond {
-                        to_clear.push(idx);
-                    }
-                }
-            }
-            if !to_clear.is_empty() {
-                changed = true;
-                for &idx in &to_clear {
-                    bin[idx] = 0;
+/// 待查点下标的存法。
+trait Idx: Copy {
+    fn of(i: usize) -> Self;
+    fn at(self) -> usize;
+}
+
+impl Idx for u32 {
+    fn of(i: usize) -> Self {
+        i as u32
+    }
+    fn at(self) -> usize {
+        self as usize
+    }
+}
+
+impl Idx for usize {
+    fn of(i: usize) -> Self {
+        i
+    }
+    fn at(self) -> usize {
+        self
+    }
+}
+
+fn thin_with<I: Idx>(w: usize, h: usize, bin: &mut [u8]) {
+    // 两个子迭代判定条件不同，各记各的待查点
+    let mut queued = [vec![false; w * h], vec![false; w * h]];
+    let mut todo: [Vec<I>; 2] = [Vec::new(), Vec::new()];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let idx = y * w + x;
+            if bin[idx] != 0 {
+                for p in 0..2 {
+                    queued[p][idx] = true;
+                    todo[p].push(I::of(idx));
                 }
             }
         }
-        if !changed {
+    }
+    let mut to_clear: Vec<I> = Vec::with_capacity(1024);
+    loop {
+        for pass in 0..2 {
+            let list = std::mem::take(&mut todo[pass]);
+            to_clear.clear();
+            // 先全部判完再一起删：判定都按这个子迭代开始时的样子
+            for &i in &list {
+                let idx = i.at();
+                queued[pass][idx] = false;
+                if bin[idx] != 0 && deletable(bin, w, idx, pass) {
+                    to_clear.push(i);
+                }
+            }
+            todo[pass] = list;
+            todo[pass].clear();
+            for &i in &to_clear {
+                bin[i.at()] = 0;
+            }
+            // 删掉的点周围的前景点邻域变了，两个子迭代都要再查
+            for &i in &to_clear {
+                let idx = i.at();
+                let (x, y) = (idx % w, idx / w);
+                for ny in y - 1..=y + 1 {
+                    for nx in x - 1..=x + 1 {
+                        if nx == 0 || ny == 0 || nx + 1 >= w || ny + 1 >= h {
+                            continue;
+                        }
+                        let n = ny * w + nx;
+                        if bin[n] == 0 {
+                            continue;
+                        }
+                        for p in 0..2 {
+                            if !queued[p][n] {
+                                queued[p][n] = true;
+                                todo[p].push(I::of(n));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if todo[0].is_empty() && todo[1].is_empty() {
             break;
+        }
+    }
+}
+
+/// 原图里每块 8 连通的墨迹，细化后一个点都没剩的，补回最靠近它重心的那个像素。
+fn keep_lost_dots(w: usize, h: usize, orig: &[u8], skel: &mut [u8]) {
+    let mut seen = vec![false; w * h];
+    let mut comp = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..w * h {
+        if orig[start] == 0 || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        comp.clear();
+        stack.push(start);
+        let mut kept = false;
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            kept |= skel[i] != 0;
+            let (x, y) = (i % w, i / w);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let n = ny * w + nx;
+                    if orig[n] != 0 && !seen[n] {
+                        seen[n] = true;
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        if kept {
+            continue;
+        }
+        let n = comp.len() as f32;
+        let cx = comp.iter().map(|&i| (i % w) as f32).sum::<f32>() / n;
+        let cy = comp.iter().map(|&i| (i / w) as f32).sum::<f32>() / n;
+        // 取块里离重心最近的像素，弯月形之类重心落在块外也不会补到空白处
+        let best = comp.iter().copied().min_by(|&a, &b| {
+            let d = |i: usize| ((i % w) as f32 - cx).powi(2) + ((i / w) as f32 - cy).powi(2);
+            d(a).total_cmp(&d(b)).then(a.cmp(&b))
+        });
+        if let Some(b) = best {
+            skel[b] = 1;
         }
     }
 }
@@ -310,10 +432,155 @@ pub fn thinning_paths(img: &RasterCanvas, opts: &ThinningOpts) -> Vec<Path> {
             }
         }
     }
+    let orig = padded.clone();
     zhang_suen_skeleton(pw, ph, &mut padded);
     let mut paths = trace_skeleton_paths(pw, ph, &padded, smooth, rdp_eps);
+    // 追踪只走「点和点之间的线」，骨架上孤零零一个点（句号、i 上的点细化后就剩这一个）
+    // 原来出不了笔。原图里这里不止一个像素才算是点，单个像素的噪点照旧不要
+    for y in 1..ph - 1 {
+        for x in 1..pw - 1 {
+            let i = y * pw + x;
+            if padded[i] == 0 || !neighbors(pw, ph, &padded, x, y).is_empty() {
+                continue;
+            }
+            let ink = (y - 1..=y + 1)
+                .flat_map(|yy| (x - 1..=x + 1).map(move |xx| yy * pw + xx))
+                .filter(|&j| orig[j] != 0)
+                .count();
+            if ink >= 2 {
+                let mut b = bh_svg::jpath::Builder::new();
+                b.move_to(x as f32, y as f32);
+                let _ = b.line_to(x as f32, y as f32);
+                paths.push(b.path);
+            }
+        }
+    }
     for p in &mut paths {
         p.translate(-1.0, -1.0);
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 原来每轮扫整张图的写法，留着对照。
+    fn reference(w: usize, h: usize, bin: &mut [u8]) {
+        let mut to_clear = Vec::new();
+        loop {
+            let mut changed = false;
+            for pass in 0..2 {
+                to_clear.clear();
+                for y in 1..h - 1 {
+                    for x in 1..w - 1 {
+                        let idx = y * w + x;
+                        if bin[idx] != 0 && deletable(bin, w, idx, pass) {
+                            to_clear.push(idx);
+                        }
+                    }
+                }
+                if !to_clear.is_empty() {
+                    changed = true;
+                    for &idx in &to_clear {
+                        bin[idx] = 0;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// 简单的伪随机数，测试可重复。
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn queued_thinning_matches_full_scan() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for case in 0..60 {
+            let (w, h) = (8 + (rng(&mut seed) % 60) as usize, 8 + (rng(&mut seed) % 60) as usize);
+            let mut img = vec![0u8; w * h];
+            // 随机粗线、方块、圆、噪点叠在一起
+            for _ in 0..(1 + rng(&mut seed) % 8) {
+                let (cx, cy) = ((rng(&mut seed) % w as u64) as f32, (rng(&mut seed) % h as u64) as f32);
+                let r = 1.0 + (rng(&mut seed) % 9) as f32;
+                let kind = rng(&mut seed) % 3;
+                let (dx, dy) = ((rng(&mut seed) % 21) as f32 - 10.0, (rng(&mut seed) % 21) as f32 - 10.0);
+                for y in 1..h - 1 {
+                    for x in 1..w - 1 {
+                        let (fx, fy) = (x as f32 - cx, y as f32 - cy);
+                        let on = match kind {
+                            0 => fx * fx + fy * fy <= r * r,
+                            1 => fx.abs() <= r && fy.abs() <= r * 0.6,
+                            _ => {
+                                let l = (dx * dx + dy * dy).sqrt().max(1.0);
+                                (fx * dy - fy * dx).abs() / l <= r * 0.4 && (fx * dx + fy * dy).abs() / l <= l * 2.0
+                            }
+                        };
+                        if on {
+                            img[y * w + x] = 1;
+                        }
+                    }
+                }
+            }
+            for _ in 0..(rng(&mut seed) % 30) {
+                let (x, y) = (1 + (rng(&mut seed) % (w as u64 - 2)) as usize, 1 + (rng(&mut seed) % (h as u64 - 2)) as usize);
+                img[y * w + x] ^= 1;
+            }
+            let mut a = img.clone();
+            let mut b = img.clone();
+            reference(w, h, &mut a);
+            keep_lost_dots(w, h, &img, &mut a);
+            zhang_suen_skeleton(w, h, &mut b);
+            assert_eq!(a, b, "第 {case} 张（{w}×{h}）结果不一样");
+        }
+    }
+
+    #[test]
+    fn small_dots_survive_thinning() {
+        let (w, h) = (40, 20);
+        let mut img = vec![0u8; w * h];
+        // 2×2 小块
+        for (x, y) in [(5, 5), (6, 5), (5, 6), (6, 6)] {
+            img[y * w + x] = 1;
+        }
+        // 直径 4 的小圆点
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 - 20.5, y as f32 - 10.5);
+                if fx * fx + fy * fy <= 4.0 {
+                    img[y * w + x] = 1;
+                }
+            }
+        }
+        // 原算法会把它们整个删光
+        let mut old = img.clone();
+        reference(w, h, &mut old);
+        assert!(old.iter().all(|&v| v == 0), "原算法本来就会抹掉小点");
+        let mut s = img.clone();
+        zhang_suen_skeleton(w, h, &mut s);
+        let left: Vec<(usize, usize)> = (0..w * h).filter(|&i| s[i] != 0).map(|i| (i % w, i / w)).collect();
+        assert_eq!(left.len(), 2, "每个小点留一个像素：{left:?}");
+        assert!(left.iter().all(|&(x, y)| img[y * w + x] != 0), "补的点在墨迹上");
+        assert!(left.iter().any(|&(x, y)| x.abs_diff(5) <= 1 && y.abs_diff(5) <= 1));
+        assert!(left.iter().any(|&(x, y)| x.abs_diff(20) <= 1 && y.abs_diff(10) <= 1));
+        // 走到出刀路这一步，句号也要有一笔
+        let canvas = RasterCanvas {
+            width: w,
+            height: h,
+            gray: img.iter().map(|&v| if v != 0 { 0 } else { 255 }).collect(),
+            dot_gray: Vec::new(),
+            downsample_scale: 1.0,
+        };
+        let opts = ThinningOpts { slider_smooth: 0, slider_optimize: 0, slider_threshold: 50 };
+        let paths = thinning_paths(&canvas, &opts);
+        assert!(paths.len() >= 2, "两个小点都要出笔：{}", paths.len());
+    }
 }

@@ -1,6 +1,5 @@
 //! 工作簿模型：读取器（`xlsx`、`xls`）把文件读成这个模型，语义一律照 Apache POI 4.0 的 usermodel，
-//! 导入器（`import`）和格式化（`format`）只看这个模型。对照基准：`golden\tools\excelimport\import.json`
-//! 。
+//! 导入器（`import`）和格式化（`format`）只看这个模型。
 
 use std::collections::BTreeMap;
 

@@ -3,7 +3,7 @@
 use bh_svg::Path;
 use serde::{Deserialize, Serialize};
 
-use crate::{mm2px, RasterCanvas};
+use crate::{paper_step_px, RasterCanvas};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,17 +28,27 @@ impl Default for SketchOpts {
     }
 }
 
+/// 按原图一个像素画到纸上 1 倍算行距，见 [`sketch_paths_scaled`]。
 pub fn sketch_paths(img: &RasterCanvas, opts: &SketchOpts) -> Vec<Path> {
+    sketch_paths_scaled(img, opts, 1.0)
+}
+
+/// 生成像素坐标系下的交叉排线（像素角为整数）。`paper_k` 是原图一个像素画到纸上放大的倍数
+/// （内部缩放 × 用户缩放），用来把「每毫米几条」换成原图上的行距：以前按像素取整又不管缩放，
+/// PDF、大图或者调了缩放以后纸上的线距就不是设的值。
+pub fn sketch_paths_scaled(img: &RasterCanvas, opts: &SketchOpts, paper_k: f32) -> Vec<Path> {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let step = (mm2px(1.0, opts.dpi) / opts.lines_per_mm.clamp(1, 8) as f32).round().max(2.0);
+    let k = crate::paper_k(paper_k, 1.0);
     let n_layers = opts.layers.clamp(1, 4);
     let angles_deg = [0.0_f32, 45.0, 90.0, 135.0];
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let diag = (w as f32).hypot(h as f32) * 0.5 + 2.0;
+    // 每层最多 2 万条线：图被放得特别大时行距会比一个像素还小，再密也只是重复扫同一排像素
+    let step = paper_step_px(opts.lines_per_mm.clamp(1, 8) as f32, opts.dpi, k).max(2.0 * diag / 20_000.0);
 
     let mut out = Vec::new();
     for (layer, &deg) in angles_deg.iter().enumerate().take(n_layers) {
@@ -58,8 +68,9 @@ pub fn sketch_paths(img: &RasterCanvas, opts: &SketchOpts) -> Vec<Path> {
                 let t = if rev { diag - si as f32 * 1.0 } else { -diag + si as f32 * 1.0 };
                 let px = cx + offset * nx + t * dx;
                 let py = cy + offset * ny + t * dy;
-                let ix = px.round() as isize;
-                let iy = py.round() as isize;
+                // 像素角为整数的坐标系（和边缘图、实心图的轮廓一致）：点落在哪个像素就是向下取整
+                let ix = px.floor() as isize;
+                let iy = py.floor() as isize;
                 let dark = ix >= 0
                     && iy >= 0
                     && (ix as usize) < w

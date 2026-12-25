@@ -44,18 +44,60 @@ pub struct DetectedTable {
 
 /// 从 PNG/JPEG/BMP/GIF/WebP 字节流识别表格网格（`scale` 为 `sheetAutoAlignScale`，默认 `60`）。
 pub fn detect_table_from_bytes(bytes: &[u8], scale: i32) -> Result<DetectedTable, String> {
-    let dyn_img = image::load_from_memory(bytes).map_err(|e| format!("解码底图失败：{e}"))?;
-    let rgba = dyn_img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut rgb = image::RgbImage::new(w, h);
-    for (x, y, px) in rgba.enumerate_pixels() {
-        let a = px[3] as f32 / 255.0;
-        let r = (px[0] as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-        let g = (px[1] as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-        let b = (px[2] as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
-    }
+    let dyn_img = crate::decode_upright(bytes).map_err(|e| format!("解码底图失败：{e}"))?;
+    // 叠白底时不再另拷一份 RGBA（原图本来就是 RGB/RGBA 时直接拿来用），省掉一整张原图大小的中间图。
+    // 不能先缩小再识别：红色锚点要在原分辨率上找纯红像素（G、B 都是 0），缩小一混色就找不到了
+    let rgb = crate::white_rgb(dyn_img, None);
     detect_table_from_rgb(&rgb, scale)
+}
+
+/// 图上的长直线：竖线的 x、横线的 y，都按占整幅的比例（0～1）。不要求围成表格。
+pub fn detect_lines_from_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let img = crate::decode_upright(bytes).map_err(|e| format!("解码底图失败：{e}"))?;
+    let img = if img.width().max(img.height()) > 1600 { img.resize(1600, 1600, image::imageops::FilterType::Triangle) } else { img };
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    if w < 12 || h < 12 {
+        return Ok(Default::default());
+    }
+    let dark = |p: &image::Rgba<u8>| (255.0 - (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)) * p[3] as f32 / 255.0;
+    let ink: Vec<f32> = rgba.pixels().map(dark).collect();
+    Ok((long_lines(w, h, |a, b| ink[b * w + a]), long_lines(h, w, |a, b| ink[a * w + b])))
+}
+
+/// 沿 `b` 方向找长线，返回它们在 `a` 方向的位置（0～1）。比两侧暗、连续长度超过 6% 才算。
+fn long_lines(n: usize, len: usize, ink: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+    let need = (len as f32 * 0.06).max(10.0);
+    let long = |a: usize| {
+        let (l, r) = (a.saturating_sub(4), (a + 4).min(n - 1));
+        let side = |o: usize, b: usize, v: f32| o == a || v > ink(o, b) + 25.0;
+        let (mut run, mut gap) = (0.0f32, 0);
+        (0..len).any(|b| {
+            let v = ink(a, b);
+            if v > 40.0 && side(l, b, v) && side(r, b, v) {
+                run += 1.0;
+                gap = 0;
+            } else if gap < 2 {
+                gap += 1;
+            } else {
+                run = 0.0;
+            }
+            run >= need
+        })
+    };
+    let mut out = Vec::new();
+    let mut a = 0;
+    while a < n {
+        let start = a;
+        while a < n && long(a) {
+            a += 1;
+        }
+        if a > start {
+            out.push((start + a) as f32 / 2.0 / n as f32);
+        }
+        a += 1;
+    }
+    out
 }
 
 const MAX_DETECT_DIM: u32 = 3200;
@@ -441,16 +483,14 @@ fn cluster_indices_by(pts: &[(f32, f32)], by_x: bool, tol: f32) -> Vec<Vec<usize
         let vb = if by_x { pts[b].0 } else { pts[b].1 };
         va.total_cmp(&vb)
     });
+    // 排过序以后只可能落进最后一组：前面的组的首值都比最后一组小了不止 tol，
+    // 所以只跟最后一组的首值比，结果和挨个组找一样，但不用每个点把所有组扫一遍
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for idx in order {
         let v = if by_x { pts[idx].0 } else { pts[idx].1 };
-        if let Some(g) = groups.iter_mut().find(|g| {
-            let g0 = if by_x { pts[g[0]].0 } else { pts[g[0]].1 };
-            (v - g0).abs() < tol
-        }) {
-            g.push(idx);
-        } else {
-            groups.push(vec![idx]);
+        match groups.last_mut() {
+            Some(g) if (v - if by_x { pts[g[0]].0 } else { pts[g[0]].1 }).abs() < tol => g.push(idx),
+            _ => groups.push(vec![idx]),
         }
     }
     for g in &mut groups {
@@ -463,6 +503,11 @@ fn cluster_indices_by(pts: &[(f32, f32)], by_x: bool, tol: f32) -> Vec<Vec<usize
     groups
 }
 
+/// 交点太多就不是表格了（多半是照片纹理、密密麻麻的字），不往下算，免得卡很久。
+const MAX_JOINTS: usize = 20_000;
+/// 剔除伪交点最多几轮。每轮能删一批，正常表格几轮就收敛了。
+const MAX_PRUNE_ROUNDS: usize = 400;
+
 fn prune_and_cluster_joints(
     pts: &mut Vec<(f32, f32)>,
     grid_mask: &[u8],
@@ -470,7 +515,10 @@ fn prune_and_cluster_joints(
     h: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
     let tol = 3.5f32;
-    loop {
+    if pts.len() > MAX_JOINTS {
+        return Err(format!("找到的交点太多（{} 个），这张图不像表格", pts.len()));
+    }
+    for _ in 0..MAX_PRUNE_ROUNDS {
         if pts.len() < 4 {
             return Err("剔除伪交点后剩余交点不足 4 个".into());
         }
@@ -490,35 +538,54 @@ fn prune_and_cluster_joints(
             }
         }
 
-        let mut remove_idx = None;
+        // 以前一轮只删一个点就重新聚类，交点一多要几千轮、每轮又全算一遍。现在一轮把能删的一起删，
+        // 但同一轮里互为上下左右邻点的只删先遇到的那个：删一个点只会改它邻点的度数，
+        // 邻点留到下一轮按删完的样子再判，效果和一个一个删一样，不会因为邻点先删了把真交点误删
+        let mut remove = vec![false; pts.len()];
+        let mut blocked = vec![false; pts.len()];
+        let mut any = false;
         for pi in 0..pts.len() {
+            if blocked[pi] {
+                continue;
+            }
             let (ci, cpos) = pt_col[pi];
             let (ri, rpos) = pt_row[pi];
             if ri == 0 || ri + 1 >= row_groups.len() || ci == 0 || ci + 1 >= col_groups.len() {
                 continue;
             }
+            let row = &row_groups[ri];
+            let col = &col_groups[ci];
+            let nbs = [
+                (rpos > 0).then(|| row[rpos - 1]),
+                row.get(rpos + 1).copied(),
+                (cpos > 0).then(|| col[cpos - 1]),
+                col.get(cpos + 1).copied(),
+            ];
+            // 邻点这一轮已经要删了，它的度数要等删完再算
+            if nbs.iter().flatten().any(|&n| remove[n]) {
+                continue;
+            }
             let p = pts[pi];
-            let mut deg = 0usize;
-            if rpos > 0 && has_line(pts[row_groups[ri][rpos - 1]], p, grid_mask, w, h) {
-                deg += 1;
-            }
-            if rpos + 1 < row_groups[ri].len() && has_line(p, pts[row_groups[ri][rpos + 1]], grid_mask, w, h) {
-                deg += 1;
-            }
-            if cpos > 0 && has_line(pts[col_groups[ci][cpos - 1]], p, grid_mask, w, h) {
-                deg += 1;
-            }
-            if cpos + 1 < col_groups[ci].len() && has_line(p, pts[col_groups[ci][cpos + 1]], grid_mask, w, h) {
-                deg += 1;
-            }
+            let deg = nbs
+                .iter()
+                .flatten()
+                .filter(|&&n| has_line(pts[n], p, grid_mask, w, h))
+                .count();
             if deg <= 2 {
-                remove_idx = Some(pi);
-                break;
+                remove[pi] = true;
+                any = true;
+                for &n in nbs.iter().flatten() {
+                    blocked[n] = true;
+                }
             }
         }
 
-        if let Some(rm) = remove_idx {
-            pts.remove(rm);
+        if any {
+            let mut k = 0;
+            pts.retain(|_| {
+                k += 1;
+                !remove[k - 1]
+            });
         } else {
             let col_xs: Vec<f32> = col_groups
                 .iter()
@@ -531,6 +598,7 @@ fn prune_and_cluster_joints(
             return Ok((col_xs, row_ys));
         }
     }
+    Err("表格线太乱，剔除伪交点一直收不住".into())
 }
 
 fn detect_merged_cells(
@@ -646,6 +714,107 @@ fn detect_merged_cells(
 mod tests {
     use super::*;
 
+    /// 原来一次删一个点的写法，留着对照。
+    fn prune_one_by_one(pts: &mut Vec<(f32, f32)>, mask: &[u8], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+        loop {
+            let cg = cluster_indices_by(pts, true, 3.5);
+            let rg = cluster_indices_by(pts, false, 3.5);
+            let mut pc = vec![(0, 0); pts.len()];
+            for (ci, g) in cg.iter().enumerate() {
+                for (k, &i) in g.iter().enumerate() {
+                    pc[i] = (ci, k);
+                }
+            }
+            let mut pr = vec![(0, 0); pts.len()];
+            for (ri, g) in rg.iter().enumerate() {
+                for (k, &i) in g.iter().enumerate() {
+                    pr[i] = (ri, k);
+                }
+            }
+            let rm = (0..pts.len()).find(|&i| {
+                let ((ci, cp), (ri, rp)) = (pc[i], pr[i]);
+                if ri == 0 || ri + 1 >= rg.len() || ci == 0 || ci + 1 >= cg.len() {
+                    return false;
+                }
+                let p = pts[i];
+                let nb = [
+                    (rp > 0).then(|| rg[ri][rp - 1]),
+                    rg[ri].get(rp + 1).copied(),
+                    (cp > 0).then(|| cg[ci][cp - 1]),
+                    cg[ci].get(cp + 1).copied(),
+                ];
+                nb.iter().flatten().filter(|&&n| has_line(pts[n], p, mask, w, h)).count() <= 2
+            });
+            match rm {
+                Some(i) => {
+                    pts.remove(i);
+                }
+                None => {
+                    let avg = |g: &Vec<usize>, x: bool| g.iter().map(|&i| if x { pts[i].0 } else { pts[i].1 }).sum::<f32>() / g.len() as f32;
+                    return (cg.iter().map(|g| avg(g, true)).collect(), rg.iter().map(|g| avg(g, false)).collect());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_pruning_matches_one_by_one_and_drops_fake_joints() {
+        // n×n 的格子线；交点里混进线上的假交点（只连两头）和线外的噪点
+        let n = 14usize;
+        let step = 30usize;
+        let (w, h) = (n * step + 40, n * step + 40);
+        let mut mask = vec![0u8; w * h];
+        let at = |k: usize| 20 + k * step;
+        for k in 0..n {
+            for t in at(0)..=at(n - 1) {
+                mask[at(k) * w + t] = 1;
+                mask[t * w + at(k)] = 1;
+            }
+        }
+        let mut pts = Vec::new();
+        for r in 0..n {
+            for c in 0..n {
+                pts.push((at(c) as f32, at(r) as f32));
+            }
+        }
+        let mut seed = 7u64;
+        let mut rnd = |m: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % m
+        };
+        // 最外一圈的行列本来就不查（那是表格外框），假交点都放在里面；
+        // 摆在两个真交点之间的 1/3、2/3 处，彼此隔得开，不会自己聚成一列
+        let mut fake = std::collections::HashSet::new();
+        for _ in 0..400 {
+            let (k, c, off) = (1 + rnd(n - 2), 1 + rnd(n - 3), [10, 20][rnd(2)]);
+            let (along, across) = (at(c) + off, at(k));
+            fake.insert(if rnd(2) == 0 { (along, across) } else { (across, along) });
+        }
+        let mut fake: Vec<_> = fake.into_iter().collect();
+        fake.sort();
+        pts.extend(fake.iter().map(|&(x, y)| (x as f32, y as f32)));
+        // 格子正中间的噪点（不在任何线上）
+        for _ in 0..40 {
+            pts.push(((at(1 + rnd(n - 3)) + 15) as f32, (at(1 + rnd(n - 3)) + 15) as f32));
+        }
+        let mut a = pts.clone();
+        let mut b = pts.clone();
+        let want = prune_one_by_one(&mut a, &mask, w, h);
+        let got = prune_and_cluster_joints(&mut b, &mask, w, h).unwrap();
+        assert_eq!((got.0.len(), got.1.len()), (want.0.len(), want.1.len()), "批量删 {got:?}，一个个删 {want:?}");
+        for (g, e) in got.0.iter().zip(&want.0).chain(got.1.iter().zip(&want.1)) {
+            assert!((g - e).abs() < 0.5, "批量删 {got:?}，一个个删 {want:?}");
+        }
+        assert_eq!(got.0.len(), n, "{:?}", got.0);
+        assert_eq!(got.1.len(), n, "{:?}", got.1);
+        for (k, v) in got.0.iter().enumerate() {
+            assert!((v - at(k) as f32).abs() < 0.5);
+        }
+        // 交点多得离谱直接说不是表格
+        let mut many = vec![(1.0f32, 1.0f32); MAX_JOINTS + 1];
+        assert!(prune_and_cluster_joints(&mut many, &mask, w, h).is_err());
+    }
+
     #[test]
     fn detects_grid_col_widths_row_heights_merges_and_red_anchor() {
         let mut img = image::RgbImage::from_pixel(420, 300, image::Rgb([255, 255, 255]));
@@ -734,5 +903,30 @@ mod tests {
         assert_eq!(det.row_heights_px.len(), 2);
         assert_eq!(det.start_col, 1, "红点落在合并格右半侧时应吸附到合并格左上角列 1");
         assert_eq!(det.start_row, 0);
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    #[test]
+    fn finds_long_lines_and_skips_short_strokes() {
+        let mut img = image::RgbImage::from_pixel(400, 600, image::Rgb([240, 238, 230]));
+        let mut ink = |x: u32, y: u32| img.put_pixel(x, y, image::Rgb([60, 60, 60]));
+        for y in 100..500 {
+            (0..2).for_each(|d| ink(80 + d, y));
+            ink(300, y);
+        }
+        for x in 80..300 {
+            ink(x, 100);
+            ink(x, 350);
+        }
+        // 一小竖，像字的笔画
+        (200..220).for_each(|y| ink(150, y));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (xs, ys) = super::detect_lines_from_bytes(png.get_ref()).unwrap();
+        let near = |v: &[f32], want: &[f32]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.004);
+        assert!(near(&xs, &[81.0 / 400.0, 300.5 / 400.0]), "{xs:?}");
+        assert!(near(&ys, &[100.5 / 600.0, 350.5 / 600.0]), "{ys:?}");
     }
 }

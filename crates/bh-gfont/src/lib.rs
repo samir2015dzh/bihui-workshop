@@ -13,7 +13,10 @@
 //! 单个字形：`u16` 码元、`i32` 坐标数 `n`、`n` 个 `f32`（x, y 交替）、`i32` 类型数 `m`、
 //! `m` 个 `u8` 点类型（`0` 抬笔移动到，`1` 落笔画到）。
 
+pub mod craft;
 pub mod derived;
+pub mod learn;
+pub mod order;
 pub mod shp;
 pub mod tea;
 mod javaio;
@@ -529,6 +532,22 @@ fn write_fields(w: &mut Writer, header: &Header) -> Result<(), Error> {
     Ok(())
 }
 
+/// 将 `Header` 与字形列表序列化为开放的无加密 v4 `.gfont` 字节流，开箱可读写，无需外部密钥。
+pub fn write_v4(header: &Header, glyphs: &[Glyph]) -> Result<Vec<u8>, Error> {
+    write_body(header, glyphs, None)
+}
+
+/// 将 `Header` 与字形列表使用指定 16 字节密钥序列化为加密 v5 `.gfont` 字节流。
+pub fn write_v5_with_key(header: &Header, glyphs: &[Glyph], key: &[u8; 16]) -> Result<Vec<u8>, Error> {
+    write_body(header, glyphs, Some(key))
+}
+
+/// 序列化 `.gfont` 字节流：若运行时配置了密钥则写出加密 v5，否则写出开放无加密 v4。
+pub fn write_gfont(header: &Header, glyphs: &[Glyph]) -> Result<Vec<u8>, Error> {
+    let key = tea::load_runtime_key();
+    write_body(header, glyphs, key.as_ref())
+}
+
 fn write_body(
     header: &Header,
     glyphs: &[Glyph],
@@ -555,10 +574,6 @@ fn write_body(
     }
     hdr.glyph_count = i32::try_from(unique_glyphs.len()).map_err(|_| Error::BadLength(0, i32::MAX))?;
 
-    let mut plain_w = Writer::with_capacity(128);
-    write_fields(&mut plain_w, &hdr)?;
-    let plain_hdr = plain_w.into_bytes();
-
     let mut ranked: Vec<usize> = (0..unique_glyphs.len()).collect();
     ranked.sort_by(|&a, &b| {
         unique_glyphs[b]
@@ -566,66 +581,104 @@ fn write_body(
             .cmp(&unique_glyphs[a].byte_weight())
             .then_with(|| a.cmp(&b))
     });
-    let preview_indices = &ranked[..ranked.len().min(30)];
+    let previews: Vec<&Glyph> = ranked.iter().take(PREVIEWS).map(|&i| unique_glyphs[i]).collect();
+    let mut zip = Vec::new();
+    if !unique_glyphs.is_empty() {
+        let mut zip_buf = Cursor::new(Vec::with_capacity(unique_glyphs.len() * 48));
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            for g in &unique_glyphs {
+                add_entry(&mut zw, g)?;
+            }
+            zw.finish()?;
+        }
+        zip = zip_buf.into_inner();
+    }
+    assemble(&hdr, &previews, &zip, encrypt_key)
+}
 
-    let mut out = Writer::with_capacity(plain_hdr.len() + unique_glyphs.len() * 64 + 64);
-    if let Some(key) = encrypt_key {
-        let cipher = tea::encrypt(&plain_hdr, key);
+/// 文件头后面放几个预览字形（体积最大的那些）。
+const PREVIEWS: usize = 30;
+
+/// 往 zip 里加一个字形，条目名是十进制码点。
+fn add_entry(zw: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>, g: &Glyph) -> Result<(), Error> {
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file(g.ch.to_string(), opts)?;
+    let mut gw = Writer::with_capacity(10 + g.coords.len() * 4 + g.types.len());
+    g.write(&mut gw)?;
+    zw.write_all(&gw.into_bytes())?;
+    Ok(())
+}
+
+/// 拼成整个文件：版本号、文件头（有密钥时加密成 v5，否则是明文 v4）、预览字形、zip。
+fn assemble(hdr: &Header, previews: &[&Glyph], zip: &[u8], key: Option<&[u8; 16]>) -> Result<Vec<u8>, Error> {
+    let mut plain_w = Writer::with_capacity(128);
+    write_fields(&mut plain_w, hdr)?;
+    let plain = plain_w.into_bytes();
+    let mut out = Writer::with_capacity(plain.len() + zip.len() + 16 * 1024);
+    if let Some(key) = key {
+        let cipher = tea::encrypt(&plain, key);
         out.i32(5);
         out.i32(i32::try_from(cipher.len()).map_err(|_| Error::BadLength(4, i32::MAX))?);
         out.bytes(&cipher);
     } else {
         out.i32(4);
-        out.bytes(&plain_hdr);
+        out.bytes(&plain);
     }
-    out.i32(preview_indices.len() as i32);
-    for &idx in preview_indices {
-        unique_glyphs[idx].write(&mut out)?;
+    out.i32(previews.len() as i32);
+    for g in previews {
+        g.write(&mut out)?;
     }
-
-    if !unique_glyphs.is_empty() {
-        let mut zip_buf = Cursor::new(Vec::with_capacity(unique_glyphs.len() * 48));
-        {
-            let mut zw = zip::ZipWriter::new(&mut zip_buf);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            for g in &unique_glyphs {
-                let entry_name = format!("{}", g.ch);
-                zw.start_file(entry_name, opts)?;
-                let mut gw = Writer::with_capacity(10 + g.coords.len() * 4 + g.types.len());
-                g.write(&mut gw)?;
-                zw.write_all(&gw.into_bytes())?;
-            }
-            zw.finish()?;
-        }
-        out.bytes(&zip_buf.into_inner());
-    }
-
+    out.bytes(zip);
     Ok(out.into_bytes())
 }
 
-/// 将 `Header` 与字形列表序列化为开放的无加密 v4 `.gfont` 字节流。
+/// 只换（`Some`）或删（`None`）一个字，别的字形的压缩数据原样搬过去：几千字的字库不用全部解开再压一遍。
+/// 出来的文件和全部重写的一样（换掉的字排到最后）。返回新文件和字数。
 ///
-/// 具备与 v5 相同的全部头字段与十进制码点 ZIP 条目，开箱可读写，无需外部密钥。
-pub fn write_v4(header: &Header, glyphs: &[Glyph]) -> Result<Vec<u8>, Error> {
-    write_body(header, glyphs, None)
-}
-
-/// 将 `Header` 与字形列表使用指定 16 字节密钥序列化为加密 v5 `.gfont` 字节流。
-pub fn write_v5_with_key(header: &Header, glyphs: &[Glyph], key: &[u8; 16]) -> Result<Vec<u8>, Error> {
-    write_body(header, glyphs, Some(key))
-}
-
-/// 序列化 `.gfont` 字节流：若运行时配置了密钥则写出加密 v5，否则写出开放无加密 v4。
-pub fn write_gfont(header: &Header, glyphs: &[Glyph]) -> Result<Vec<u8>, Error> {
+/// `header` 按字数给出新文件头。原文件不是同样规格的（版本、作者、字号框不同，或有重复、坏的条目）返回
+/// `None`，由调用方走全部重写。
+pub fn replace_glyph(data: Vec<u8>, ch: u16, glyph: Option<&Glyph>, header: impl Fn(usize) -> Header) -> Result<Option<(Vec<u8>, usize)>, Error> {
     let key = tea::load_runtime_key();
-    write_body(header, glyphs, key.as_ref())
-}
-
-/// 使用运行时注入密钥写出加密 v5 `.gfont`；未配置密钥时返回 [`Error::MissingKey`]。
-pub fn write_v5(header: &Header, glyphs: &[Glyph]) -> Result<Vec<u8>, Error> {
-    let key = tea::load_runtime_key().ok_or(Error::MissingKey)?;
-    write_v5_with_key(header, glyphs, &key)
+    let version = if key.is_some() { 5 } else { 4 };
+    let mut f = GFont::from_bytes_with_key(data, key.as_ref())?;
+    let want = header(f.len());
+    let same = (f.header.version, &f.header.author, f.header.size) == (version, &want.author, want.size);
+    if !same || f.by_char.len() != f.entries.len() || f.by_char.contains_key(&0) || glyph.is_some_and(|g| g.ch != ch) {
+        return Ok(None);
+    }
+    let keep: Vec<(usize, u16)> = f.entries.iter().copied().filter(|e| e.1 != ch).collect();
+    // 每个字形多大（解开后的字节数，和 `byte_weight` 差一个固定数），挑预览用
+    let mut sizes: Vec<(usize, u16)> = Vec::with_capacity(keep.len() + 1);
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        if let Some(z) = f.zip.as_mut() {
+            for &(i, c) in &keep {
+                let e = z.by_index_raw(i)?;
+                sizes.push((e.size() as usize, c));
+                zw.raw_copy_file(e)?;
+            }
+        }
+        if let Some(g) = glyph {
+            sizes.push((g.byte_weight() + 10, ch));
+            add_entry(&mut zw, g)?;
+        }
+        zw.finish()?;
+    }
+    let n = sizes.len();
+    // 稳定排序：一样大的按文件里的先后
+    sizes.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut previews = Vec::with_capacity(PREVIEWS);
+    for &(_, c) in sizes.iter().take(PREVIEWS) {
+        let g = if c == ch { glyph.cloned() } else { f.real_glyph(c)? };
+        previews.extend(g);
+    }
+    let mut hdr = header(n);
+    hdr.version = version;
+    hdr.glyph_count = i32::try_from(n).map_err(|_| Error::BadLength(0, i32::MAX))?;
+    let zip = if n == 0 { Vec::new() } else { buf.into_inner() };
+    Ok(Some((assemble(&hdr, &previews.iter().collect::<Vec<_>>(), &zip, key.as_ref())?, n)))
 }
 
 fn read_legacy_fields(r: &mut Reader) -> Result<Header, Error> {

@@ -40,12 +40,12 @@ fn sin_table() -> &'static [f32; 16384] {
     })
 }
 
-/// `j.b.a(float)`：查表 sin。
+/// 查表 sin。
 pub fn lut_sin(r: f32) -> f32 {
     sin_table()[((r * 2607.5945f32) as i32 & 16383) as usize]
 }
 
-/// `j.b.b(float)`：查表 cos。
+/// 查表 cos。
 pub fn lut_cos(r: f32) -> f32 {
     sin_table()[(((r + (std::f64::consts::FRAC_PI_2 as f32)) * 2607.5945f32) as i32 & 16383) as usize]
 }
@@ -59,6 +59,8 @@ pub struct Builder {
     pub path: Path,
     cx: f32,
     cy: f32,
+    /// 最后一个“移到”点，闭合时画回这里。
+    start: (f32, f32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +83,7 @@ impl Builder {
             p.xy.push(x);
             p.xy.push(y);
         }
+        self.start = (x, y);
         self.cx = x;
         self.cy = y;
     }
@@ -100,14 +103,11 @@ impl Builder {
 
     /// `g()`：闭合——画回最后一个“移到”点。
     pub fn close(&mut self) -> Result<(), MissingMoveTo> {
-        let p = &self.path;
-        for i in (0..p.kinds.len()).rev() {
-            if p.kinds[i] == MOVE {
-                let (x, y) = (p.xy[2 * i], p.xy[2 * i + 1]);
-                return self.line_to(x, y);
-            }
+        if self.path.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // 记着起点，不往回找：一条几万点的路径里连着很多个 `z` 会越来越慢
+        self.line_to(self.start.0, self.start.1)
     }
 
     /// `a(f2..f7, step)`：三次贝塞尔，从当前点出发。
@@ -171,9 +171,11 @@ impl Builder {
         Ok(())
     }
 
-    /// `a(rx, ry, rot, large, sweep, x, y, step)`：SVG 弧线。逐行照抄 标准（含原版的怪处：
-    /// 半径不够时本应放大半径的分支因为比较的是一个恒为 0 的变量而永远不走；
-    /// 判别式小于 0 时也不截到 0，`sqrt` 得 NaN）。
+    /// `a(rx, ry, rot, large, sweep, x, y, step)`：SVG 弧线，按 SVG 规范 F.6.5/F.6.6 换算圆心。
+    ///
+    /// 运算顺序和 float 精度照抄原实现，但修掉了原实现两处错：
+    /// 半径不够（λ > 1）时本应等比放大半径的分支因为比较的是一个恒为 0 的变量而永远不走，
+    /// 判别式小于 0 时也不截到 0——`sqrt` 得 NaN，整段弧退化成一条直线。
     #[allow(clippy::too_many_arguments)]
     pub fn arc_to(&mut self, rx: f32, ry: f32, rot: f32, large: bool, sweep: bool, x: f32, y: f32, step: f32) -> Result<(), MissingMoveTo> {
         if self.cx == x && self.cy == y {
@@ -182,8 +184,8 @@ impl Builder {
         if rx == 0.0 || ry == 0.0 {
             return self.line_to(x, y);
         }
-        let f2 = rx.abs();
-        let f3 = ry.abs();
+        let mut f2 = rx.abs();
+        let mut f3 = ry.abs();
         let ang = to_radians(rot as f64 % 360.0) as f32;
         let f11 = (ang as f64).cos() as f32;
         let f10 = (ang as f64).sin() as f32;
@@ -191,13 +193,23 @@ impl Builder {
         let f13 = (self.cy - y) / 2.0;
         let f14 = f11 * f12 + f10 * f13; // x1'
         let f12 = -f10 * f12 + f11 * f13; // y1'
-        let mut rx2 = f2 * f2;
-        let ry2 = f3 * f3;
         let x1p2 = f14 * f14;
         let y1p2 = f12 * f12;
+        // F.6.6：λ = x1'²/rx² + y1'²/ry² > 1 说明半径连两端点都够不着，等比放大到正好够
+        let lambda = x1p2 / (f2 * f2) + y1p2 / (f3 * f3);
+        if lambda > 1.0 {
+            let k = lambda.sqrt();
+            f2 *= k;
+            f3 *= k;
+        }
+        let mut rx2 = f2 * f2;
+        let ry2 = f3 * f3;
         let mut f25: f32 = if large == sweep { -1.0 } else { 1.0 };
         rx2 = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2) / (rx2 * y1p2 + ry2 * x1p2);
-        // `f13 = f8 < 0.0f ? 0.0f : f13;`，f8 恒为 0
+        // 舍入误差会让放大后（或正好半圆）的判别式略小于 0，截到 0：圆心落在弦中点
+        if rx2.is_nan() || rx2 < 0.0 {
+            rx2 = 0.0;
+        }
         f25 = (f25 as f64 * (rx2 as f64).sqrt()) as f32;
         let cxp = f25 * (f2 * f12 / f3);
         f25 *= -(f3 * f14 / f2);
@@ -212,11 +224,12 @@ impl Builder {
         let vy = (-f12 - cyp) / f3;
         let n = (ux * ux + uy * uy).sqrt();
         let sign: f32 = if uy < 0.0 { -1.0 } else { 1.0 };
-        let theta1 = to_degrees(sign as f64 * ((ux / n) as f64).acos()) as f32;
+        let theta1 = to_degrees(sign as f64 * ((ux / n) as f64).clamp(-1.0, 1.0).acos()) as f32;
         let n = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt();
         let p = ux * vx + uy * vy;
         let sign: f32 = if ux * vy - uy * vx < 0.0 { -1.0 } else { 1.0 };
-        let mut dtheta = to_degrees(sign as f64 * ((p / n) as f64).acos());
+        // 正好半圆时舍入会让比值略小于 -1，`acos` 得 NaN，整段弧变成一条直线（原实现如此）：夹住
+        let mut dtheta = to_degrees(sign as f64 * ((p / n) as f64).clamp(-1.0, 1.0).acos());
         if !sweep && dtheta > 0.0 {
             dtheta -= 360.0;
         } else if sweep && dtheta < 0.0 {
@@ -294,8 +307,8 @@ impl Builder {
         }
     }
 
-    /// `a(float[])`：折线/多边形，总是闭合回第一个点。
-    pub fn polyline(&mut self, pts: &[f32]) {
+    /// `a(float[])`：折线、多边形。多边形连回第一个点；原实现连折线也闭合，会多写一笔。
+    pub fn polyline(&mut self, pts: &[f32], closed: bool) {
         if pts.len() < 2 {
             return;
         }
@@ -305,11 +318,26 @@ impl Builder {
             let _ = self.line_to(pts[i], pts[i + 1]);
             i += 2;
         }
-        let _ = self.line_to(pts[0], pts[1]);
+        if closed {
+            let _ = self.line_to(pts[0], pts[1]);
+        }
     }
 
-    /// `a(x, y, w, h)`：矩形（不管圆角）。
-    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+    /// `a(x, y, w, h)`：矩形。有圆角时按规范从上边左端起笔，顺时针走一圈。
+    #[allow(clippy::too_many_arguments)]
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32, step: f32) {
+        if rx > 0.0 && ry > 0.0 {
+            let (r, b) = (x + w, y + h);
+            self.move_to(x + rx, y);
+            for (lx, ly, ax, ay) in [(r - rx, y, r, y + ry), (r, b - ry, r - rx, b), (x + rx, b, x, b - ry), (x, y + ry, x + rx, y)] {
+                // 圆角占满整条边时中间没有直线
+                if (lx, ly) != (self.cx, self.cy) {
+                    let _ = self.line_to(lx, ly);
+                }
+                let _ = self.arc_to(rx, ry, 0.0, false, true, ax, ay, step);
+            }
+            return;
+        }
         self.move_to(x, y);
         let _ = self.line_to(x + w, y);
         let _ = self.line_to(x + w, y + h);
@@ -430,5 +458,36 @@ mod tests {
     fn lut_basics() {
         assert_eq!(lut_sin(0.0), 0.0);
         assert_eq!(lut_cos(0.0), 1.0);
+    }
+
+    fn max_dist_from_chord(p: &Path) -> f32 {
+        // 弦是 (0,0)-(10,0)：离 x 轴最远的点
+        p.xy.chunks(2).map(|c| c[1].abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn arc_radius_too_small_is_scaled_up_not_flattened() {
+        // 半弦长 5，半径 4：按规范放大到 5，得到一个半圆（最远离弦 5），不能退化成直线
+        let mut b = Builder::new();
+        b.move_to(0.0, 0.0);
+        b.arc_to(4.0, 4.0, 0.0, false, true, 10.0, 0.0, 0.005).unwrap();
+        assert!(b.path.xy.len() > 8, "应该是曲线，得到 {} 个点", b.path.xy.len() / 2);
+        let d = max_dist_from_chord(&b.path);
+        assert!((d - 5.0).abs() < 0.05, "半圆高度应约为 5，得到 {d}");
+        assert!(b.path.xy.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn arc_exact_semicircle_and_negative_radius() {
+        // 半径正好等于半弦长：判别式可能因舍入略小于 0，要截到 0
+        let mut b = Builder::new();
+        b.move_to(0.0, 0.0);
+        b.arc_to(5.0, 5.0, 0.0, false, true, 10.0, 0.0, 0.005).unwrap();
+        assert!((max_dist_from_chord(&b.path) - 5.0).abs() < 0.05);
+        // 负半径取绝对值，结果和正半径一样
+        let mut n = Builder::new();
+        n.move_to(0.0, 0.0);
+        n.arc_to(-5.0, -5.0, 0.0, false, true, 10.0, 0.0, 0.005).unwrap();
+        assert_eq!(n.path.xy, b.path.xy);
     }
 }

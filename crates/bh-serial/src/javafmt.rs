@@ -2,7 +2,25 @@
 //!
 //! 固件指令中的浮点数统一输出带小数点的十进制（如 `5.0`、`1.0E7`），因此拼指令时走 [`java_float`]。
 
-/// 浮点数最短十进制表示（兼容 IEEE-754 单精度格式规则）。
+/// 写进 G-code / 固件指令里的数：平常和 [`java_float`] 一字不差；
+/// 但原实现在不到 0.001 或上千万时会写成 `5.0E-4` 这种科学计数法，Grbl 把 `E` 当成字地址报错、
+/// Marlin 把 `E-4` 当成 E 轴（挤出 / E 轴升降笔会动）。这种数改写成普通小数；NaN、无穷写 0。
+pub fn g_float(v: f32) -> String {
+    if !v.is_finite() {
+        return "0.0".into();
+    }
+    let a = v.abs();
+    if a == 0.0 || (1.0e-3..1.0e7).contains(&a) {
+        return java_float(v);
+    }
+    let s = if a < 1.0e-3 { format!("{v:.5}") } else { format!("{v:.1}") };
+    let s = s.trim_end_matches('0');
+    let s = if s.ends_with('.') { format!("{s}0") } else { s.to_string() };
+    if s == "-0.0" { "0.0".into() } else { s }
+}
+
+/// 原实现 `String.valueOf(float)` / `Float.toString(float)`（JDK 19 及以后的「最短表示」算法；
+/// 程序自带的 JRE 是 21）。
 ///
 /// 规则：
 /// - `NaN`、`Infinity`、`-Infinity`；`0.0`、`-0.0`；
@@ -98,7 +116,6 @@ pub fn java_parse_int(s: &str) -> Option<i32> {
 }
 
 /// 常见子集：去掉首尾空白后按十进制解析
-/// 。
 pub fn java_parse_float(s: &str) -> Option<f32> {
     let t = s.trim();
     if t.is_empty() {
@@ -118,6 +135,18 @@ pub fn java_parse_float(s: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g_float_never_writes_exponents() {
+        assert_eq!(g_float(5.0), "5.0");
+        assert_eq!(g_float(0.25), "0.25");
+        assert_eq!(g_float(0.0005), "0.0005");
+        assert_eq!(g_float(-0.0001), "-0.0001");
+        assert_eq!(g_float(1.0e-9), "0.0");
+        assert_eq!(g_float(f32::NAN), "0.0");
+        assert_eq!(g_float(2.5e7), "25000000.0");
+        assert!(!g_float(1.0e-4).contains('E'));
+    }
 
     #[test]
     fn float_like_java() {

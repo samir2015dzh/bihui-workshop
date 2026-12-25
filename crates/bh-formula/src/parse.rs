@@ -39,6 +39,18 @@ pub enum CancelKind {
     Cross,
 }
 
+/// 各列怎么对齐，和表格线（装在 `Box` 里：`Node` 一大，嵌套很深的公式解析时就会爆栈）：`{cc|c}` 的竖线画在第几列前面，`\\hline` 画在第几行上面。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Columns {
+    /// `aligned`、`gather`、`dcases` 这些：每格按展示样式排（求和号是大的、上下限在上下），行间多留一点。
+    pub display: bool,
+    /// `aligned` 这种两列一对、对齐在等号上的：一对里面不留空。
+    pub pairs: bool,
+    pub align: Vec<char>,
+    pub cols: Vec<usize>,
+    pub rows: Vec<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
     Char { c: char, class: Class },
@@ -80,7 +92,8 @@ pub enum Node {
     Cancel { kind: CancelKind, body: Vec<Node> },
     /// 占位留空不画笔迹（`\phantom{...}`）。
     Phantom(Vec<Node>),
-    Matrix { rows: Vec<Vec<Vec<Node>>>, align: Vec<char>, left: Option<char>, right: Option<char>, array: bool },
+    /// `gaps[i]`：第 i 行后面 `\\[2mm]` 加的额外行距（em，可为负）；没写就是 0（或数组短于行数）。
+    Matrix { rows: Vec<Vec<Vec<Node>>>, left: Option<char>, right: Option<char>, array: bool, gaps: Vec<f64>, cols: Box<Columns> },
     Style(Style),
 }
 
@@ -198,6 +211,20 @@ fn monospace(c: char) -> char {
 }
 
 /// 递归转换节点树中的普通字母字形（保留上下标、括号等内部结构）。
+/// 字体命令换字用的函数。
+fn font_map(name: &str) -> fn(char) -> char {
+    match name {
+        "mathit" | "it" => italic,
+        "mathbf" | "boldsymbol" | "bm" | "bf" => bold,
+        "mathbb" | "Bbb" => blackboard,
+        "mathcal" | "mathscr" => calligraphic,
+        "mathfrak" => fraktur,
+        "mathsf" => sans_serif,
+        "mathtt" => monospace,
+        _ => roman,
+    }
+}
+
 fn map_font_nodes(nodes: Vec<Node>, map_fn: fn(char) -> char) -> Vec<Node> {
     nodes
         .into_iter()
@@ -423,6 +450,7 @@ fn symbol(name: &str) -> Option<(char, Class)> {
         "succ" => ('≻', Rel),
         "preceq" => ('⪯', Rel),
         "succeq" => ('⪰', Rel),
+        "rightleftharpoons" => ('⇌', Rel),
         "because" => ('∵', Rel),
         "therefore" => ('∴', Rel),
         "neg" | "lnot" => ('¬', Ord),
@@ -448,6 +476,7 @@ fn big_op(name: &str) -> Option<(char, bool)> {
         "iint" => ('∬', false),
         "iiint" => ('∭', false),
         "oint" => ('∮', false),
+        "oiint" => ('∯', false),
         _ => return None,
     })
 }
@@ -496,6 +525,8 @@ fn xarrow_char(name: &str) -> Option<char> {
         "xmapsto" => '↦',
         "xhookrightarrow" => '↪',
         "xhookleftarrow" => '↩',
+        "xrightleftharpoons" => '⇌',
+        "xlongequal" => '=',
         _ => return None,
     })
 }
@@ -542,6 +573,9 @@ fn plain_char(c: char) -> Node {
     Node::Char { c: ch, class }
 }
 
+/// 把字母换成某种字体的写法。
+type Styler = fn(char) -> char;
+
 const MAX_PARSE_DEPTH: usize = 128;
 
 struct Parser {
@@ -555,6 +589,26 @@ pub type Result<T> = std::result::Result<T, String>;
 impl Parser {
     fn peek(&self) -> Option<char> {
         self.s.get(self.i).copied()
+    }
+
+    /// 刚吃掉 `\\` 之后：跳过 `*` 和紧跟着的 `[2mm]` 行距参数，返回额外行距（em）。
+    /// 方括号里认不出是长度时不动它（当普通文字），免得把 `a\\[b]` 里的内容吞掉。
+    fn row_gap(&mut self) -> f64 {
+        if self.peek() == Some('*') {
+            self.i += 1;
+        }
+        if self.peek() != Some('[') {
+            return 0.0;
+        }
+        let Some(close) = self.s[self.i..].iter().take(48).position(|&c| c == ']') else { return 0.0 };
+        let inner: String = self.s[self.i + 1..self.i + close].iter().collect();
+        match tex_length_em(&inner) {
+            Some(em) => {
+                self.i += close + 1;
+                em
+            }
+            None => 0.0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -683,6 +737,15 @@ impl Parser {
     fn expr_inner(&mut self, stop: &[char]) -> Result<Vec<Node>> {
         let mut out = Vec::new();
         let mut infix: Option<String> = None;
+        // `\bf`、`\rm`、`\it` 这种旧写法管到这一组结束：从 `out` 的第几个开始是这种字体
+        let mut font: Option<(usize, Styler)> = None;
+        let styled = |out: &mut Vec<Node>, font: &mut Option<(usize, Styler)>| {
+            if let Some((from, f)) = font {
+                let tail = out.split_off(*from);
+                out.extend(map_font_nodes(tail, *f));
+                *from = out.len();
+            }
+        };
         let mut top_part: Vec<Node> = Vec::new();
         loop {
             self.skip_ws();
@@ -700,7 +763,15 @@ impl Parser {
                     }
                     self.i += 1;
                     infix = Some(self.command_name()?);
+                    styled(&mut out, &mut font);
                     top_part = std::mem::take(&mut out);
+                    font = font.map(|(_, f)| (0, f));
+                }
+                Some('\\') if self.at_command(&["bf", "rm", "it"]) && !self.font_with_arg() => {
+                    self.i += 1;
+                    let f = font_map(&self.command_name()?);
+                    styled(&mut out, &mut font);
+                    font = Some((out.len(), f));
                 }
                 Some(_) => {
                     if let Some(a) = self.atom()? {
@@ -710,6 +781,7 @@ impl Parser {
                 }
             }
         }
+        styled(&mut out, &mut font);
         if let Some(cmd) = infix {
             let node = match cmd.as_str() {
                 "over" => Node::Frac { num: top_part, den: out, style: None },
@@ -721,6 +793,11 @@ impl Parser {
         } else {
             Ok(out)
         }
+    }
+
+    /// `\rm{d}x`：很多人当成 `\mathrm{d}x` 写，只管花括号里面。
+    fn font_with_arg(&self) -> bool {
+        self.s[self.i + 3..].iter().find(|c| !c.is_whitespace()) == Some(&'{')
     }
 
     fn at_command(&self, names: &[&str]) -> bool {
@@ -738,17 +815,22 @@ impl Parser {
 
     /// 读紧跟着的 `^`、`_`（最多各一个）。
     fn scripts(&mut self, mut base: Node) -> Result<Node> {
-        let mut sup = None;
+        let mut sup: Option<Vec<Node>> = None;
         let mut sub = None;
+        // 到现在为止上标里只有撇号
+        let mut only_primes = false;
         loop {
             self.skip_ws();
             match self.peek() {
                 Some('^') => {
-                    if sup.is_some() {
+                    if sup.is_some() && !only_primes {
                         return Err("重复的上标".into());
                     }
                     self.i += 1;
-                    sup = Some(self.arg()?);
+                    // `y'^2`：平方接在撇号后面
+                    let v = self.arg()?;
+                    sup.get_or_insert_default().extend(v);
+                    only_primes = false;
                 }
                 Some('_') => {
                     if sub.is_some() {
@@ -768,6 +850,7 @@ impl Parser {
                         existing.extend(primes);
                     } else {
                         sup = Some(primes);
+                        only_primes = true;
                     }
                 }
                 Some('\\') if self.at_command(&["limits", "nolimits"]) => {
@@ -798,6 +881,8 @@ impl Parser {
             self.skip_ws();
             if self.at_command(&["\\"]) {
                 self.i += 2;
+                // \substack 里的行距参数没地方用，跳过就行（原来会当成文字画出来）
+                self.row_gap();
                 continue;
             }
             self.expect('}')?;
@@ -909,6 +994,15 @@ impl Parser {
                 Node::OverUnder { over: false, label, base, class: Class::Ord }
             }
             "substack" => self.parse_substack()?,
+            "ce" => {
+                let t = crate::chem::to_latex(&self.raw_group()?)?;
+                let mut p = Parser { s: t.chars().collect(), i: 0, depth: self.depth + 1 };
+                let v = p.expr(&[])?;
+                if p.i < p.s.len() {
+                    return Err("化学式写法有误".into());
+                }
+                Node::Group(v)
+            }
             "boxed" => Node::Boxed(self.arg()?),
             "cancel" => Node::Cancel { kind: CancelKind::Forward, body: self.arg()? },
             "bcancel" => Node::Cancel { kind: CancelKind::Backward, body: self.arg()? },
@@ -972,18 +1066,7 @@ impl Parser {
             }
             "mathrm" | "rm" | "mathit" | "it" | "mathbf" | "boldsymbol" | "bm" | "bf" | "mathbb" | "Bbb" | "mathcal" | "mathscr" | "mathfrak" | "mathsf" | "mathtt" => {
                 let body = self.arg()?;
-                let map_fn: fn(char) -> char = match n {
-                    "mathrm" | "rm" => roman,
-                    "mathit" | "it" => italic,
-                    "mathbf" | "boldsymbol" | "bm" | "bf" => bold,
-                    "mathbb" | "Bbb" => blackboard,
-                    "mathcal" | "mathscr" => calligraphic,
-                    "mathfrak" => fraktur,
-                    "mathsf" => sans_serif,
-                    "mathtt" => monospace,
-                    _ => roman,
-                };
-                Node::Group(map_font_nodes(body, map_fn))
+                Node::Group(map_font_nodes(body, font_map(n)))
             }
             "not" => {
                 let next = self.atom()?.ok_or_else(|| "\\not 后面缺少被否定符号".to_string())?;
@@ -1049,6 +1132,32 @@ impl Parser {
         Ok(Some(node))
     }
 
+    /// `{cc|c}`：每列怎么对齐、竖线在哪。单独一个函数，免得 `environment` 层层嵌套时占太多栈。
+    #[inline(never)]
+    fn columns(&mut self) -> Result<(Vec<char>, Columns)> {
+        let mut align = Vec::new();
+        let mut lines = Columns::default();
+        for c in self.raw_group()?.chars() {
+            match c {
+                'l' | 'c' | 'r' => align.push(c),
+                '|' => lines.cols.push(align.len()),
+                _ => {}
+            }
+        }
+        Ok((align, lines))
+    }
+
+    /// 行首的 `\hline`。
+    #[inline(never)]
+    fn hlines(&mut self, row: usize, lines: &mut Columns) {
+        self.skip_ws();
+        while self.at_command(&["hline"]) {
+            self.i += 6;
+            self.skip_ws();
+            lines.rows.push(row);
+        }
+    }
+
     /// `\begin{array}{cc} ... \end{array}` 以及 matrix、pmatrix、bmatrix、vmatrix、Bmatrix、cases、aligned。
     fn environment(&mut self) -> Result<Node> {
         let env = self.raw_group()?;
@@ -1064,7 +1173,7 @@ impl Parser {
             "rcases" => (None, Some('}'), false),
             other => return Err(format!("不认识的环境 {other}")),
         };
-        let mut align: Vec<char> = if array { self.raw_group()?.chars().filter(|c| matches!(c, 'l' | 'c' | 'r')).collect() } else { Vec::new() };
+        let (mut align, mut lines) = if array { self.columns()? } else { Default::default() };
         if matches!(env.as_str(), "cases" | "dcases" | "rcases") {
             align = vec!['l', 'l'];
         } else if matches!(env.as_str(), "aligned" | "align" | "align*" | "split") {
@@ -1072,9 +1181,19 @@ impl Parser {
         } else if matches!(env.as_str(), "eqnarray" | "eqnarray*") {
             align = vec!['r', 'c', 'l'];
         }
+        lines.pairs = matches!(env.as_str(), "aligned" | "align" | "align*" | "split");
+        lines.display = lines.pairs || matches!(env.as_str(), "eqnarray" | "eqnarray*" | "gather" | "gather*" | "gathered" | "dcases");
         let mut rows: Vec<Vec<Vec<Node>>> = vec![vec![]];
+        let mut gaps: Vec<f64> = Vec::new();
         loop {
-            let cell = self.expr(&['&'])?;
+            if rows.last().is_some_and(Vec::is_empty) {
+                self.hlines(rows.len() - 1, &mut lines);
+            }
+            let mut cell = self.expr(&['&'])?;
+            if lines.pairs && rows.last().is_some_and(|r| r.len() % 2 == 1) {
+                // `a &= b`：等号前面要当成有东西，才留得出等号该有的空
+                cell.insert(0, Node::Group(vec![]));
+            }
             rows.last_mut().unwrap().push(cell);
             self.skip_ws();
             if self.peek() == Some('&') {
@@ -1083,6 +1202,8 @@ impl Parser {
             }
             if self.at_command(&["\\"]) {
                 self.i += 2;
+                gaps.resize(rows.len(), 0.0);
+                gaps[rows.len() - 1] = self.row_gap();
                 rows.push(vec![]);
                 continue;
             }
@@ -1101,8 +1222,46 @@ impl Parser {
         if rows.len() > 1 && rows.last().is_some_and(|r| r.len() == 1 && r[0].is_empty()) {
             rows.pop();
         }
-        Ok(Node::Matrix { rows, align, left, right, array })
+        gaps.truncate(rows.len());
+        lines.align = align;
+        Ok(Node::Matrix { rows, left, right, array, gaps, cols: Box::new(lines) })
     }
+}
+
+/// TeX 长度换算成 em（按 10pt 字号：1em = 10pt，1ex ≈ 0.43em）。认不出返回 None。
+fn tex_length_em(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let num_end = t
+        .char_indices()
+        .find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || ((c == '-' || c == '+') && i == 0)))
+        .map_or(t.len(), |(i, _)| i);
+    let (n, unit) = t.split_at(num_end);
+    let unit = unit.trim();
+    let k = match n {
+        "" => 1.0,
+        "-" => -1.0,
+        "+" => 1.0,
+        _ => n.parse::<f64>().ok()?,
+    };
+    let pt = 0.1;
+    let per = match unit {
+        "em" => 1.0,
+        "ex" => 0.43,
+        "pt" => pt,
+        "bp" => pt * 72.27 / 72.0,
+        "mm" => pt * 72.27 / 25.4,
+        "cm" => pt * 72.27 / 2.54,
+        "in" => pt * 72.27,
+        "pc" => pt * 12.0,
+        "dd" => pt * 1238.0 / 1157.0,
+        "mu" => 1.0 / 18.0,
+        "sp" => pt / 65536.0,
+        "\\baselineskip" | "\\normalbaselineskip" => 1.2,
+        "\\jot" => 0.3,
+        _ => return None,
+    };
+    let em = k * per;
+    em.is_finite().then_some(em.clamp(-10.0, 10.0))
 }
 
 /// 解析整条公式（支持顶层 `\\` 多行公式，自动按左对齐多行排版）。
@@ -1112,8 +1271,10 @@ pub fn parse(src: &str) -> Result<Vec<Node>> {
     p.skip_ws();
     if p.at_command(&["\\"]) {
         let mut rows = vec![vec![first]];
+        let mut gaps = Vec::new();
         while p.at_command(&["\\"]) {
             p.i += 2;
+            gaps.push(p.row_gap());
             let row = p.expr(&[])?;
             rows.push(vec![row]);
             p.skip_ws();
@@ -1125,7 +1286,8 @@ pub fn parse(src: &str) -> Result<Vec<Node>> {
         if rows.len() > 1 && rows.last().is_some_and(|r| r.len() == 1 && r[0].is_empty()) {
             rows.pop();
         }
-        return Ok(vec![Node::Matrix { rows, align: vec!['l'], left: None, right: None, array: false }]);
+        gaps.truncate(rows.len());
+        return Ok(vec![Node::Matrix { rows, left: None, right: None, array: false, gaps, cols: Box::new(Columns { align: vec!['l'], display: true, ..Default::default() }) }]);
     }
     if p.i < p.s.len() {
         let rest: String = p.s[p.i..].iter().take(10).collect();
@@ -1137,6 +1299,69 @@ pub fn parse(src: &str) -> Result<Vec<Node>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_spacing_argument_is_not_drawn() {
+        // `\\[2mm]` 的 [2mm] 原来被当成文字画出来
+        let top = parse("a\\\\[2mm]b").unwrap();
+        let Node::Matrix { rows, gaps, .. } = &top[0] else { panic!("{top:?}") };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], parse("b").unwrap());
+        assert!((gaps[0] - 0.569).abs() < 0.01, "{gaps:?}");
+        let m = parse("\\begin{matrix}1\\\\[-1ex]2\\\\*[3pt]3\\end{matrix}").unwrap();
+        let Node::Matrix { rows, gaps, .. } = &m[0] else { panic!("{m:?}") };
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][0], parse("2").unwrap());
+        assert_eq!(rows[2][0], parse("3").unwrap());
+        assert!((gaps[0] + 0.43).abs() < 1e-9 && (gaps[1] - 0.3).abs() < 1e-9, "{gaps:?}");
+        let sub = parse("\\sum_{\\substack{i\\\\[1pt]j}}x").unwrap();
+        assert_eq!(sub, parse("\\sum_{\\substack{i\\\\j}}x").unwrap());
+        // 方括号里不是长度：照常当文字
+        let lit = parse("a\\\\[b]").unwrap();
+        let Node::Matrix { rows, .. } = &lit[0] else { panic!() };
+        assert_eq!(rows[1][0], parse("[b]").unwrap());
+        // 额外行距真的拉开了两行
+        let tight = crate::outline_mm("a\\\\b", 10.0).unwrap();
+        let loose = crate::outline_mm("a\\\\[5mm]b", 10.0).unwrap();
+        assert!(loose.height > tight.height + 1.0, "{} / {}", loose.height, tight.height);
+    }
+
+    #[test]
+    fn superscript_after_primes() {
+        let a = parse("y'^2").unwrap();
+        assert_eq!(a, parse("y^{\\prime 2}").unwrap());
+        assert!(parse("f'^{2}(x)+f''_1^2").is_ok());
+        assert!(parse("x^2^3").is_err() && parse("x'^2^3").is_err());
+    }
+
+    /// 对齐在等号上的多行公式：和写成一行时的空一样宽；求和号是大的。
+    #[test]
+    fn aligned_rows_look_like_single_lines() {
+        let size = |s: &str| crate::outline_mm(s, 10.0).map(|f| (f.width, f.height)).unwrap();
+        let (one, _) = size("y = ax + b");
+        for s in ["\\begin{aligned} y &= ax + b \\end{aligned}", "\\begin{split} y &= ax + b \\\\ y &= a \\end{split}"] {
+            assert!((size(s).0 - one).abs() < 0.1, "{s} {} / {one}", size(s).0);
+        }
+        let (_, tall) = size("\\sum_{i=1}^{n} i");
+        assert!((size("\\begin{gather}\\sum_{i=1}^{n} i\\end{gather}").1 - tall).abs() < 0.1);
+        // 矩阵照旧：列间留一个字宽，格子里按正文样式
+        assert!(size("\\begin{matrix}\\sum_{i=1}^{n} i\\end{matrix}").1 < tall - 1.0);
+        assert!((size("\\begin{matrix}a&b\\end{matrix}").0 - size("ab").0 - 10.0).abs() < 1.0);
+    }
+
+    /// 旧写法的字体命令管到这一组结束。
+    #[test]
+    fn old_font_switches_cover_the_group() {
+        let draw = |s: &str| format!("{:?}", crate::outline_mm(s, 10.0).unwrap());
+        let same = |a: &str, b: &str| assert_eq!(draw(a), draw(b), "{a}");
+        same("{\\bf AB}C", "\\mathbf{AB}C");
+        same("x{\\rm ABC}_1", "x\\mathrm{ABC}_1");
+        same("{\\bf A \\rm B}", "\\mathbf{A}\\mathrm{B}");
+        same("{\\bf A \\over B}", "{\\mathbf{A} \\over \\mathbf{B}}");
+        // 带花括号的照旧只管括号里
+        same("\\bf{A}B", "\\mathbf{A}B");
+        same("x_\\bf A", "x_{\\mathbf{A}}");
+    }
 
     #[test]
     fn basics() {

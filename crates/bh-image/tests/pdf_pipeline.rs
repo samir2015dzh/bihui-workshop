@@ -95,6 +95,7 @@ fn six_image_modes_end_to_end_on_synthetic_canvas() {
         offset_y: 0.0,
         start_gcode: String::new(),
         end_gcode: String::new(),
+        tip: None,
     };
     let gcode = generate(
         &ln,
@@ -124,6 +125,17 @@ fn pure_rust_pdf_rendering_and_pipeline() {
     assert!(p0.canvas.gray_at(p0.canvas.width / 2, p0.canvas.height / 2) < 10);
     assert_eq!(p0.canvas.gray_at(5, 5), 255);
 
+    // 存出来的 PNG 就是那些像素；预览按比例缩小
+    let png = image::load_from_memory(&p0.png().unwrap()).unwrap().into_rgb8();
+    assert_eq!(png, p0.image);
+    let t = p0.thumbnail(300);
+    assert_eq!(t.width().max(t.height()), 300);
+    assert_eq!(t.get_pixel(t.width() / 2, t.height() / 2).0, [0; 3]);
+    // 上限小于页面时按上限渲染，画布不超
+    let small = render_pdf_page(&pdf_bytes, 0, 200.0, 96, 512).unwrap();
+    assert!(small.canvas.width.max(small.canvas.height) <= 512);
+
+    // 第 2 页直接送入边缘轮廓管线，验证输出物理毫米尺寸 = 160pt × 25.4/72 = 56.44mm 宽、40pt = 14.11mm 高
     let (canvas1, internal_scale) = decode_image_or_pdf(&pdf_bytes, 1, 200.0, 96, 4000).unwrap();
     let paths = process_image_mode(
         &canvas1,

@@ -7,19 +7,22 @@
 //! - [`page`]：文字框、矢量图形、流程图、公式、Excel 表格、元素排序、画布与坐标系变换。
 //! - [`flow`]、[`shapes`]、[`vector`]：流程图模型与路由、标准二维轮廓 形状展平（`FlatteningPathIterator`）、矢量图形折线。
 //!
-//! 对照：`golden\data\text-*`、`page`/`vector` 等用例的 `paths.txt`（`tests\golden.rs`）。
 
 pub mod flow;
 pub mod fontlib;
+pub mod formula;
 pub mod geom;
 pub mod grid;
 pub mod jchar;
 pub mod layout;
+pub mod morph;
 pub mod note;
 pub mod page;
 pub mod rng;
 pub mod shapes;
 pub mod sheet;
+#[cfg(test)]
+mod testkit;
 pub mod textbox;
 pub mod vector;
 pub mod word;

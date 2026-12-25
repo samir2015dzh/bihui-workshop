@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 roxmltree = "0.20.0"
+bh-xml = { path = "../bh-xml" }
 ttf-parser = "0.25.1"
 regex = "1.11.1"
 thiserror.workspace = true

@@ -4,10 +4,12 @@
 //! 按系统字体轮廓提取字形路径，使用自适应曲线展平（flatness 0.25 用户单位）生成折线，
 //! 坐标保留两位小数写入 `d` 属性，支持 `<tspan>` 的位置偏移与字体属性继承。
 
+use crate::css::Css;
 use crate::flatten::{flatten, FlatSeg};
 use crate::font::{FontLibrary, ResolvedFont, Seg};
 use regex::Regex;
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{OnceLock, RwLock};
 
 const WS: &str = r"[ \t\n\x0B\x0C\r]";
 const DOT: &str = r"[^\n\r\u{85}\u{2028}\u{2029}]";
@@ -33,19 +35,84 @@ pub fn rewrite(svg: &str, fonts: &FontLibrary) -> String {
         return svg.to_string();
     }
     let svg = self_closing_re().replace_all(svg, "");
+    let mut up = Outer { src: &svg, at: 0, stack: Vec::new(), css: Css::parse(&svg) };
     text_re()
-        .replace_all(&svg, |c: &regex::Captures| to_path(&c[1], &c[2], fonts))
+        .replace_all(&svg, |c: &regex::Captures| {
+            let outer = up.layers(c.get(0).map_or(0, |m| m.start()));
+            to_path(&c[1], &c[2], &outer, &up.css, fonts)
+        })
         .into_owned()
 }
 
+/// 顺着源码记住现在在哪几层 `<g>` / `<svg>` 里面：字号、对齐、字体写在外层的要继承下来。
+struct Outer<'a> {
+    src: &'a str,
+    at: usize,
+    stack: Vec<String>,
+    css: Css,
+}
+
+impl Outer<'_> {
+    /// 走到 `to`，返回外面各层的属性（近的在前）。
+    fn layers(&mut self, to: usize) -> Vec<String> {
+        while self.at < to {
+            let Some(lt) = self.src[self.at..to].find('<').map(|p| p + self.at) else { break };
+            let rest = &self.src[lt..];
+            let skip = |end: &str| rest.find(end).map_or(self.src.len(), |e| lt + e + end.len());
+            if rest.starts_with("<!--") {
+                self.at = skip("-->");
+                continue;
+            }
+            if rest.starts_with("<![CDATA[") {
+                self.at = skip("]]>");
+                continue;
+            }
+            self.at = skip(">");
+            let tag = self.src[lt + 1..self.at].trim_end_matches('>');
+            let name = tag.trim_start_matches('/').split([' ', '\t', '\r', '\n', '/']).next().unwrap_or("");
+            if !matches!(name, "g" | "svg" | "a" | "switch") {
+                continue;
+            }
+            if tag.starts_with('/') {
+                self.stack.pop();
+            } else if !tag.ends_with('/') {
+                self.stack.push(with_css(name, &tag[name.len()..], &self.css));
+            }
+        }
+        self.at = self.at.max(to);
+        self.stack.iter().rev().cloned().collect()
+    }
+}
+
+/// 把样式表里对上的声明放进这个元素的 style（自己写的 style 排在后面，更优先）。
+fn with_css(tag: &str, attrs: &str, css: &Css) -> String {
+    if css.is_empty() {
+        return attrs.to_string();
+    }
+    let (class, id) = (raw_attr(attrs, "class"), raw_attr(attrs, "id"));
+    let d = css.decls(tag, |k| if k == "class" { class.as_deref() } else { id.as_deref() });
+    if d.is_empty() {
+        return attrs.to_string();
+    }
+    format!(" style=\"{d};{}\" {attrs}", raw_attr(attrs, "style").unwrap_or_default().replace('"', "'"))
+}
+
 struct Run {
-    attrs: String,
+    /// 从本段所在元素往外逐层的「自己声明的属性」：`[本 tspan, 父 tspan, …, <text>]`。
+    /// 字体属性按这个顺序一层层找（每层里 style 优先于同名属性），就是 CSS 的继承。
+    layers: Vec<String>,
+    /// 这一段开头要生效的定位属性（x/y/dx/dy），由外到内。只有元素自己声明了才挪笔位置；
+    /// 只给元素里的第一段文字用，后面的文字接着笔位置往下排。
+    pos: Vec<String>,
     text: String,
 }
 
-fn to_path(attrs: &str, content: &str, fonts: &FontLibrary) -> String {
+fn to_path(attrs: &str, content: &str, outer: &[String], css: &Css, fonts: &FontLibrary) -> String {
+    let attrs = &with_css("text", attrs, css);
+    let mut layers = vec![attrs.clone()];
+    layers.extend_from_slice(outer);
     let mut runs = Vec::new();
-    collect(content, attrs, 0, &mut runs);
+    collect(content, &layers, css, &mut Vec::new(), 0, &mut runs);
     let n = runs.len();
     for (i, r) in runs.iter_mut().enumerate() {
         let mut t = blank_re().replace_all(&r.text, " ").into_owned();
@@ -60,23 +127,33 @@ fn to_path(attrs: &str, content: &str, fonts: &FontLibrary) -> String {
 
     let mut all: Vec<Seg> = Vec::new();
     let mut any = false;
-    let mut pen_x = attr(attrs, "x", 0.0);
-    let mut pen_y = attr(attrs, "y", 0.0);
+    // <text> 自己的 x/y/dx/dy 只定第一个字的位置；原实现每段（包括 tspan 后面的裸文字）都把
+    // 笔位置重置回 <text> 的 x，tspan 继承父级 x/y 又被拉回起点，几段字叠在一起。
+    let em = font_size(&layers);
+    let mut pen_x = attr(attrs, "x", 0.0, em) + attr(attrs, "dx", 0.0, em);
+    let mut pen_y = attr(attrs, "y", 0.0, em) + attr(attrs, "dy", 0.0, em);
     for run in &runs {
+        let mut run_x = pen_x;
+        let mut run_y = pen_y;
+        let size = font_size(&run.layers);
+        for p in &run.pos {
+            if has(p, "x") {
+                run_x = attr(p, "x", run_x, size);
+            }
+            if has(p, "y") {
+                run_y = attr(p, "y", run_y, size);
+            }
+            run_x += attr(p, "dx", 0.0, size);
+            run_y += attr(p, "dy", 0.0, size);
+        }
         if run.text.is_empty() {
+            pen_x = run_x;
+            pen_y = run_y;
             continue;
         }
-        let own = run.attrs.as_str();
-        let mut size = attr(own, "font-size", 12.0);
-        if size.is_nan() || size <= 0.0 {
-            size = 12.0;
-        }
-        let anchor = attr_str(own, "text-anchor").unwrap_or_else(|| "start".into());
-        let family = attr_str(own, "font-family").unwrap_or_else(|| "Microsoft YaHei".into());
-        let mut run_x = if has(own, "x") { attr(own, "x", 0.0) } else { pen_x };
-        let mut run_y = if has(own, "y") { attr(own, "y", 0.0) } else { pen_y };
-        run_x += attr(own, "dx", 0.0);
-        run_y += attr(own, "dy", 0.0);
+        let layers = &run.layers;
+        let anchor = layered_str(layers, "text-anchor").unwrap_or_else(|| "start".into());
+        let family = layered_str(layers, "font-family").unwrap_or_else(|| "Microsoft YaHei".into());
 
         let Some(font) = fonts.resolve(&strip_family(&family)) else { continue };
         let gv = font.layout(&run.text, size);
@@ -101,11 +178,19 @@ fn to_path(attrs: &str, content: &str, fonts: &FontLibrary) -> String {
     if d.is_empty() {
         return String::new();
     }
-    let fill = escape(&attr_str(attrs, "fill").unwrap_or_else(|| "#000000".into()));
+    // 空心字（`fill="none"` 加描边）换成路径以后没有描边了，照实写会被当成看不见的底框跳过
+    let fill = attr_str(attrs, "fill").filter(|f| f != "none" && f != "transparent");
+    let fill = escape(&fill.unwrap_or_else(|| "#000000".into()));
     let transform = attr_str(attrs, "transform").unwrap_or_default();
     let mut s = format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"none\"");
     if !transform.is_empty() {
         s.push_str(&format!(" transform=\"{}\"", escape(&transform)));
+    }
+    // 藏起来的文字换成路径以后还是藏着
+    for k in ["display", "visibility"] {
+        if let Some(v) = attr_str(attrs, k) {
+            s.push_str(&format!(" {k}=\"{}\"", escape(&v)));
+        }
     }
     s.push_str("/>");
     s
@@ -120,7 +205,8 @@ fn is_tspan_open(tag_lower: &str) -> bool {
 }
 
 /// 把 text 内容拆成 run：裸文字一段，每个 tspan 递归一段。
-fn collect(content: &str, inherited: &str, depth_lvl: usize, out: &mut Vec<Run>) {
+/// `layers` 是当前元素往外的各层声明；`pending` 是还没被哪段文字用掉的定位属性。
+fn collect(content: &str, layers: &[String], css: &Css, pending: &mut Vec<String>, depth_lvl: usize, out: &mut Vec<Run>) {
     if depth_lvl > MAX_TSPAN_DEPTH {
         return;
     }
@@ -148,7 +234,7 @@ fn collect(content: &str, inherited: &str, depth_lvl: usize, out: &mut Vec<Run>)
         let lower = tag.to_lowercase();
         if is_tspan_open(&lower) {
             if !text.is_empty() {
-                out.push(Run { attrs: inherited.to_string(), text: decode(&text) });
+                out.push(Run { layers: layers.to_vec(), pos: std::mem::take(pending), text: decode(&text) });
                 text.clear();
             }
             if tag.ends_with('/') {
@@ -186,8 +272,17 @@ fn collect(content: &str, inherited: &str, depth_lvl: usize, out: &mut Vec<Run>)
                 None => &content[gt + 1..],
             };
             let declared = if tag.chars().count() > 5 { java_trim(substring_chars(tag, 5)) } else { "" };
-            let attrs = if declared.is_empty() { inherited.to_string() } else { format!("{declared} {inherited}") };
-            collect(body, &attrs, depth_lvl + 1, out);
+            let mut child_layers = Vec::with_capacity(layers.len() + 1);
+            child_layers.push(with_css("tspan", declared, css));
+            child_layers.extend_from_slice(layers);
+            // 这个 tspan 自己声明的定位排在外层还没用掉的后面；tspan 里一个字都没有的话，
+            // 它的定位作废，不影响后面的文字
+            let keep = pending.len();
+            if !declared.is_empty() {
+                pending.push(declared.to_string());
+            }
+            collect(body, &child_layers, css, pending, depth_lvl + 1, out);
+            pending.truncate(keep);
             i = match close {
                 Some((_, e)) => e,
                 None => len,
@@ -197,7 +292,7 @@ fn collect(content: &str, inherited: &str, depth_lvl: usize, out: &mut Vec<Run>)
         }
     }
     if !text.is_empty() {
-        out.push(Run { attrs: inherited.to_string(), text: decode(&text) });
+        out.push(Run { layers: layers.to_vec(), pos: std::mem::take(pending), text: decode(&text) });
     }
 }
 
@@ -283,17 +378,23 @@ pub fn java_double_to_string(d: f64) -> String {
     }
 }
 
-/// `attr(attrs, name, dflt)`：数值属性，去掉 mm/px 单位，pt 按 1.3333 换算。
-fn attr(attrs: &str, name: &str, dflt: f32) -> f32 {
+/// `attr(attrs, name, dflt)`：数值属性，去掉 mm/px 单位，pt 按 1.3333 换算；`em` 是现在的字号。
+/// 每个字一个坐标的（`x="10 20 30"`）取第一个，后面的字接着往下排。
+fn attr(attrs: &str, name: &str, dflt: f32, em: f32) -> f32 {
     let Some(v) = attr_str(attrs, name) else { return dflt };
-    let r = if let Some(s) = v.strip_suffix("mm") {
+    let v = v.split([' ', ',', '\t', '\r', '\n']).next().unwrap_or("");
+    let r = if let Some(s) = v.strip_suffix("em") {
+        java_parse_float(s).map(|f| f * em)
+    } else if let Some(s) = v.strip_suffix("ex") {
+        java_parse_float(s).map(|f| f * em / 2.0)
+    } else if let Some(s) = v.strip_suffix("mm") {
         java_parse_float(s)
     } else if let Some(s) = v.strip_suffix("px") {
         java_parse_float(s)
     } else if let Some(s) = v.strip_suffix("pt") {
         java_parse_float(s).map(|f| f * 1.3333f32)
     } else {
-        java_parse_float(&v)
+        java_parse_float(v)
     };
     r.unwrap_or(dflt)
 }
@@ -302,10 +403,34 @@ fn has(attrs: &str, name: &str) -> bool {
     raw_attr(attrs, name).is_some()
 }
 
+/// 字体属性按「自己 → 祖先」逐层找，第一层有声明（属性或 style）就用它。原实现把所有层的属性拼成
+/// 一个字符串只认第一个 style：tspan 自己带了 style（哪怕只写了 fill），父级 style 里的
+/// font-size/font-family 就丢了。
+fn layered_str(layers: &[String], name: &str) -> Option<String> {
+    layers.iter().find_map(|l| attr_str(l, name))
+}
+
+/// 这一层的字号：自己没写就看外层；`em`、`%` 是外层字号的几倍。都没有、写得不对是 12。
+fn font_size(layers: &[String]) -> f32 {
+    let Some(i) = layers.iter().position(|l| attr_str(l, "font-size").is_some()) else { return 12.0 };
+    let v = attr_str(&layers[i], "font-size").unwrap_or_default();
+    let up = |k: f32, s: &str| java_parse_float(s).map_or(12.0, |f| f * k * font_size(&layers[i + 1..]));
+    let size = if let Some(s) = v.strip_suffix("rem") {
+        java_parse_float(s).map_or(12.0, |f| f * 16.0)
+    } else if let Some(s) = v.strip_suffix("em") {
+        up(1.0, s)
+    } else if let Some(s) = v.strip_suffix('%') {
+        up(0.01, s)
+    } else {
+        attr(&layers[i], "font-size", 12.0, 12.0)
+    };
+    if size.is_nan() || size <= 0.0 { 12.0 } else { size }
+}
+
 /// `attrStr`：font-size/font-family/text-anchor/fill 再看 style 里的同名声明（后写的生效）。
 fn attr_str(attrs: &str, name: &str) -> Option<String> {
     let mut value = raw_attr(attrs, name);
-    if matches!(name, "font-size" | "font-family" | "text-anchor" | "fill") {
+    if matches!(name, "font-size" | "font-family" | "text-anchor" | "fill" | "display" | "visibility") {
         let style = raw_attr(attrs, "style").unwrap_or_default();
         for decl in java_split(&style, ';') {
             if let Some(colon) = decl.find(':') {
@@ -333,14 +458,23 @@ fn java_split(s: &str, sep: char) -> Vec<&str> {
     v
 }
 
-/// `rawAttr`：`(?:^|\s)name\s*=\s*(["'])(.*?)\1`，不区分大小写，取第一个，值 trim。
-fn raw_attr(attrs: &str, name: &str) -> Option<String> {
+/// 找某个属性的正则，按属性名留着：名字一共十来个，图纸里的文字却有几千条，每次现编要占掉大半时间。
+fn attr_re(name: &str) -> Option<&'static Regex> {
+    static SEEN: RwLock<BTreeMap<String, Option<&'static Regex>>> = RwLock::new(BTreeMap::new());
+    if let Some(r) = SEEN.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+        return *r;
+    }
     let pat = format!(
         r#"(?i)(?:^|{WS}){}{WS}*={WS}*(?:"({DOT}*?)"|'({DOT}*?)')"#,
         regex::escape(name)
     );
-    let re = Regex::new(&pat).ok()?;
-    let c = re.captures(attrs)?;
+    let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
+    *seen.entry(name.into()).or_insert_with(|| Regex::new(&pat).ok().map(|r| &*Box::leak(Box::new(r))))
+}
+
+/// `rawAttr`：`(?:^|\s)name\s*=\s*(["'])(.*?)\1`，不区分大小写，取第一个，值 trim。
+fn raw_attr(attrs: &str, name: &str) -> Option<String> {
+    let c = attr_re(name)?.captures(attrs)?;
     let v = c.get(1).or_else(|| c.get(2))?.as_str();
     Some(java_trim(v).to_string())
 }
@@ -361,7 +495,37 @@ fn strip_family(family: &str) -> String {
 }
 
 fn decode(s: &str) -> String {
-    s.replace("&lt;", "<")
+    // `&#45;`、`&#x4E2D;`
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("&#") {
+        out.push_str(&rest[..i]);
+        let t = &rest[i + 2..];
+        let c = t.find(';').filter(|&e| e <= 8).and_then(|e| {
+            let n = match t[..e].strip_prefix(['x', 'X']) {
+                Some(h) => u32::from_str_radix(h, 16).ok()?,
+                None => t[..e].parse().ok()?,
+            };
+            Some((char::from_u32(n)?, e))
+        });
+        match c {
+            Some((c, e)) => {
+                // `&#38;lt;` 里的 & 不能再和后面的字凑成别的；不换行空格当普通空格
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '\u{A0}' => out.push(' '),
+                    c => out.push(c),
+                }
+                rest = &t[e + 1..];
+            }
+            None => {
+                out.push_str("&#");
+                rest = t;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
@@ -435,7 +599,7 @@ mod tests {
     fn attrs() {
         assert_eq!(raw_attr(r#"x="130" y='105' font-size="16""#, "y").as_deref(), Some("105"));
         assert_eq!(raw_attr(r#"data-x="1" x="2""#, "x").as_deref(), Some("2"));
-        assert_eq!(attr(r#"font-size="12pt""#, "font-size", 0.0), 12.0 * 1.3333);
+        assert_eq!(attr(r#"font-size="12pt""#, "font-size", 0.0, 12.0), 12.0 * 1.3333);
         assert_eq!(attr_str(r#"fill="red" style="fill: blue;""#, "fill").as_deref(), Some("blue"));
         assert_eq!(java_parse_float("1.5f"), Some(1.5));
         assert_eq!(java_parse_float("abc"), None);
@@ -444,13 +608,61 @@ mod tests {
     #[test]
     fn self_closing_and_deeply_nested_tspan_are_safe() {
         let mut runs = Vec::new();
-        collect(r#"<tspan x="10"/>Hello"#, "", 0, &mut runs);
+        collect(r#"<tspan x="10"/>Hello"#, &[String::new()], &Css::default(), &mut Vec::new(), 0, &mut runs);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].text, "Hello");
 
         let deep = format!("{}A", "<tspan>".repeat(5000));
         let mut deep_runs = Vec::new();
-        collect(&deep, "", 0, &mut deep_runs);
+        collect(&deep, &[String::new()], &Css::default(), &mut Vec::new(), 0, &mut deep_runs);
         assert!(deep_runs.len() <= MAX_TSPAN_DEPTH + 2);
+    }
+
+    #[test]
+    fn tspan_only_moves_pen_when_it_declares_position() {
+        let mut runs = Vec::new();
+        let text_attrs = r#"x="20" y="150" font-size="12""#.to_string();
+        collect(r#"中文<tspan dx="3" font-size="8">小</tspan> 尾巴"#, &[text_attrs], &Css::default(), &mut Vec::new(), 0, &mut runs);
+        assert_eq!(runs.len(), 3);
+        // <text> 的 x/y 已经用作起始笔位置，裸文字不再重置
+        assert!(runs[0].pos.is_empty());
+        // tspan 只带自己声明的 dx，不带父级 x/y
+        assert_eq!(runs[1].pos, vec![r#"dx="3" font-size="8""#.to_string()]);
+        assert!(!has(&runs[1].pos[0], "x"));
+        // tspan 后面的裸文字接着笔位置排
+        assert!(runs[2].pos.is_empty());
+        assert_eq!(font_size(&runs[1].layers), 8.0);
+        assert_eq!(font_size(&runs[2].layers), 12.0);
+    }
+
+    #[test]
+    fn tspan_style_does_not_hide_parent_style_font() {
+        let mut runs = Vec::new();
+        let text_attrs = r#"style="font-size:20px;font-family:SimSun""#.to_string();
+        collect(r#"A<tspan style="fill:red">B</tspan><tspan font-size="9">C</tspan>"#, &[text_attrs], &Css::default(), &mut Vec::new(), 0, &mut runs);
+        assert_eq!(runs.len(), 3);
+        // 自己 style 里没写字号，就往外找到父级 style 里的
+        assert_eq!(font_size(&runs[1].layers), 20.0);
+        assert_eq!(layered_str(&runs[1].layers, "font-family").as_deref(), Some("SimSun"));
+        assert_eq!(layered_str(&runs[1].layers, "fill").as_deref(), Some("red"));
+        // 自己的属性比继承来的 style 优先
+        assert_eq!(font_size(&runs[2].layers), 9.0);
+    }
+
+    #[test]
+    fn tspan_runs_are_laid_out_one_after_another() {
+        // 三段字依次排开，不叠在同一个起点：轮廓的最右点应该随段数增加
+        let fonts = FontLibrary::system();
+        let one = rewrite(r#"<svg><text x="10" y="50" font-size="20">AB</text></svg>"#, fonts);
+        let three = rewrite(r#"<svg><text x="10" y="50" font-size="20">AB<tspan>CD</tspan>EF</text></svg>"#, fonts);
+        let max_x = |s: &str| -> f32 {
+            let d = s.split("d=\"").nth(1).unwrap_or("").split('"').next().unwrap_or("");
+            d.split(['M', 'L', 'Z'])
+                .filter_map(|p| p.split_whitespace().next()?.parse::<f32>().ok())
+                .fold(f32::MIN, f32::max)
+        };
+        if one.contains("<path") {
+            assert!(max_x(&three) > max_x(&one) + 20.0, "{one}\n{three}");
+        }
     }
 }

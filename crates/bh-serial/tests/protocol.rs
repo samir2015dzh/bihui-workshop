@@ -361,7 +361,10 @@ fn grbl_apply_settings_uses_line_by_line_aux_streamer() {
     let (mut m, t) = grbl_connected(AppSettings::default(), "1.1h");
     assert!(m.apply_firmware_settings(0));
     assert_eq!(m.aux_streamers(), 1);
-    // h(false, false)：不用窗口，一行一行等 ok
+    // h(false, false)：不用窗口，一行一行等 ok；先等机器停下（G4 P0）
+    assert_eq!(t.take_written_string(), "G4 P0\n");
+    t.push_rx("ok\r\n");
+    m.poll(1);
     assert_eq!(t.take_written_string(), "$30=50\n");
     t.push_rx("ok\r\n");
     m.poll(1);
@@ -481,9 +484,9 @@ fn marlin_handshake_settings_and_files() {
             &Event::FileDeleted("File deleted:A.GCO".into()),
         ]
     );
-    // Marlin 按 "\n" 切行：带 \r 的 ok 认不出来
+    // 回 \r\n 的 Marlin 也认得出 ok
     t.push_rx("ok\r\n");
-    assert!(!has(&m.poll(0), &Event::ResponseOk));
+    assert!(has(&m.poll(0), &Event::ResponseOk));
 }
 
 #[test]
@@ -541,20 +544,27 @@ fn marlin_numbered_stream_and_resend() {
         )
     );
     assert!(sent.contains("N2 G1 X10*83\n"));
-    // 固件要求从第 2 行重发：已发未应答清空，从行号 2 起重新排队发送
-    t.push_rx("Resend: 2\n");
+    // 第 1 行（M110）、第 2 行（G28）应答了
+    t.push_rx("ok\nok\n");
+    m.poll(1);
+    // 固件要求从第 2 行重发：已发未应答清空，从行号 2 起先只重发一行，等它应答了再接着灌
+    t.push_rx("Error:checksum mismatch, Last Line: 1\nResend: 2\n");
     let evs = m.poll(1);
     assert!(has(&evs, &Event::Resend(2)));
+    assert_eq!(t.take_written_string(), format!("{}\n", commands::marlin::with_checksum("G1 X10", 2)));
+    assert_eq!(m.streamer.in_flight(), 1);
+    // Resend 后面的 ok 是坏行的；原先在途的第 3、4 行到了固件也各报一次 Resend: 2 + ok：都不算，也不再重灌
+    t.push_rx("ok\nError:Line Number is not Last Line Number+1, Last Line: 1\nResend: 2\nok\nResend: 2\nok\n");
+    m.poll(1);
+    assert_eq!(t.take_written_string(), "");
+    assert_eq!(m.streamer.in_flight(), 1);
+    // 重发的第 2 行应答了：恢复按窗口发
+    t.push_rx("ok\n");
+    m.poll(1);
     assert_eq!(
         t.take_written_string(),
-        format!(
-            "{}\n{}\n{}\n",
-            commands::marlin::with_checksum("G1 X10", 2),
-            commands::marlin::with_checksum("G1 Y10", 3),
-            commands::marlin::with_checksum("G1 X0", 4)
-        )
+        format!("{}\n{}\n", commands::marlin::with_checksum("G1 Y10", 3), commands::marlin::with_checksum("G1 X0", 4))
     );
-    assert_eq!(m.streamer.in_flight(), 3);
 }
 
 #[test]
@@ -881,4 +891,95 @@ fn round5_grbl_apply_lines_skips_laser_and_bachin_and_elapsed_freezes_on_pause()
     assert_eq!(m.streamer.elapsed_ms(9500), 500, "暂停 8 秒内已用时必须冻结");
     m.streamer.toggle_pause(&mut m.controller, &mut m.port, 9500);
     assert_eq!(m.streamer.elapsed_ms(9800), 800, "恢复后仅累加实际书写时长");
+}
+
+#[test]
+fn grbl_resume_keeps_pen_up_when_paused_in_a_travel() {
+    let (mut m, t) = grbl_connected(AppSettings::default(), "1.1h");
+    // 抬笔以后正在空走时暂停
+    let travel: String = (0..30).map(|i| format!("G0 X{i}0 Y{i}0\n")).collect();
+    m.stream_text(&format!("G1G90 Z5.0F10000\nG1 X1 Y1\nG1G90 Z0.0F10000\n{travel}"), 0);
+    t.push_rx("ok\r\nok\r\nok\r\n");
+    m.poll(1);
+    m.toggle_pause(2);
+    while m.streamer.in_flight() > 0 {
+        t.push_rx("ok\r\n");
+        m.poll(3);
+    }
+    assert!(m.streamer.is_running() && m.streamer.is_paused());
+    t.take_writes();
+    // 继续：暂停前笔是抬着的，补发抬笔，不落笔
+    m.toggle_pause(4);
+    let s = t.take_written_string();
+    assert!(s.starts_with("G1G90 Z0.0F10000\n"), "{s}");
+    assert!(!s.contains("Z5.0"), "{s}");
+}
+
+#[test]
+fn grbl_param_error_releases_the_aux_queue() {
+    let (mut m, t) = grbl_connected(AppSettings::default(), "1.1h");
+    assert!(m.read_firmware_params());
+    t.push_rx("$30=1000.000\r\n$31=0\r\nok\r\n");
+    m.poll(0);
+    m.write_grbl_params(&[(30, 900.0), (31, 5.0)], 0).unwrap();
+    assert!(m.params_writing());
+    // 机器不在 Idle：$30= 回 error:8；临时队列要当它应答过，接着发下一行，最后结束
+    t.push_rx("error:8\r\n");
+    m.poll(0);
+    assert!(t.take_written_string().ends_with("$31=5.0\n"));
+    t.push_rx("ok\r\n");
+    m.poll(0);
+    assert!(!m.params_writing());
+}
+
+#[test]
+fn marlin_sd_open_failed_stops_the_upload() {
+    let (mut m, t) = marlin_connected(Dialect::Marlin);
+    t.push_rx("FIRMWARE_NAME:Marlin 2.1.2\nok\n");
+    m.poll(0);
+    t.take_writes();
+    assert!(m.start_sd_upload("toolongname", "G28\nG1 X1\nG1 X2\n", 0));
+    t.take_writes();
+    t.push_rx("ok\nopen failed, File: toolongname.gco.\nok\n");
+    let evs = m.poll(1);
+    assert!(evs.iter().any(|e| matches!(e, Event::Alert(a) if a.starts_with(bh_serial::machine::SD_OPEN_FAILED))));
+    assert!(m.sd_upload_progress().is_none());
+    // 后面的内容一行都没发
+    t.push_rx("ok\nok\n");
+    m.poll(2);
+    assert!(!t.take_written_string().contains("G1 X"));
+}
+
+#[test]
+fn resume_restores_feed_and_relative_mode() {
+    let (mut m, t) = grbl_connected(AppSettings::default(), "1.1h");
+    let rel: String = (0..30).map(|_| "X1 Y1\n".to_string()).collect();
+    m.stream_text(&format!("G91\nG1 X1 F1500\n{rel}"), 0);
+    t.push_rx("ok\r\nok\r\n");
+    m.poll(1);
+    m.toggle_pause(2);
+    while m.streamer.in_flight() > 0 {
+        t.push_rx("ok\r\n");
+        m.poll(3);
+    }
+    t.take_writes();
+    m.toggle_pause(4);
+    let s = t.take_written_string();
+    // 落笔（G1G90 Z..F10000）以后补一行还原成相对坐标、写字速度
+    assert!(s.starts_with("G1G90 Z5.0F10000\nG1 G91 F1500\nX1 Y1\n"), "{s}");
+}
+
+#[test]
+fn start_paused_sends_nothing_until_resume() {
+    let (mut m, t) = marlin_connected(Dialect::KAt);
+    t.push_rx("K_AT v1\n");
+    m.poll(0);
+    t.take_writes();
+    m.streamer.load_numbered(&m.controller, &["G1 X1", "G1 X2"]);
+    m.streamer.start_paused(&mut m.controller, 0);
+    assert!(m.streamer.is_running() && m.streamer.is_paused());
+    assert_eq!(t.take_written_string(), "");
+    m.toggle_pause(1);
+    let s = t.take_written_string();
+    assert!(s.starts_with(&format!("{}\nM110 N0\n", commands::kat::pen(true))), "{s}");
 }

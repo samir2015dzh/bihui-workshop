@@ -13,7 +13,7 @@ use bh_gcode::Path;
 use serde_json::{Map, Value};
 
 use crate::geom::{self, Rect};
-use crate::layout::{first_line_offset, indent_paragraphs, layout, Ctx};
+use crate::layout::{first_line_offset, indent_paragraphs, layout_checked, Ctx};
 
 /// 一个排好的文字框（局部像素坐标，左上角 0,0）。
 #[derive(Debug, Clone)]
@@ -26,10 +26,12 @@ pub struct TextBox {
     pub paths: Vec<Path>,
     /// 排版用的文字。
     laid: String,
+    /// 最近一次排版框里装不下、后面有字没排出来（见 [`TextBox::truncated`]）。
+    truncated: bool,
 }
 
 impl TextBox {
-    /// 。字形为空（全是排不出来的字）时返回 None。
+    /// 字形为空（全是排不出来的字）时返回 None。
     pub fn create(ctx: &mut Ctx, pi: PageInfo, text: &str, fmt: WordContentFormat) -> Option<TextBox> {
         if !pi.line_gap.is_finite()
             || !pi.space.is_finite()
@@ -41,7 +43,7 @@ impl TextBox {
             return None;
         }
         let laid = if fmt.auto_gp { indent_paragraphs(text, fmt.gp_num, false) } else { text.to_string() };
-        let mut t = TextBox { text: text.to_string(), fmt, pi, b: Rect::NAN, paths: Vec::new(), laid };
+        let mut t = TextBox { text: text.to_string(), fmt, pi, b: Rect::NAN, paths: Vec::new(), laid, truncated: false };
         t.relayout(ctx);
         let mut b = geom::bounds_all(&t.paths);
         if b.a.is_nan() || b.c.is_nan() {
@@ -77,8 +79,14 @@ impl TextBox {
     fn relayout(&mut self, ctx: &mut Ctx) {
         let off = first_line_offset(ctx, &self.pi, &self.laid, &self.fmt);
         let mut paths = Vec::new();
-        layout(ctx, &self.laid, &self.pi, &mut paths, off);
+        let (_, truncated) = layout_checked(ctx, &self.laid, &self.pi, &mut paths, off);
         self.paths = paths;
+        self.truncated = truncated;
+    }
+
+    /// 框太小、后面的字没排进去。界面可以据此提示「文字没显示完，请拉大文字框」。
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     /// 框宽（像素，）。

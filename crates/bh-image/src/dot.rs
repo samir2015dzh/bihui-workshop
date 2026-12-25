@@ -1,10 +1,16 @@
 //! 灰度点阵页签。
+//!
+//! 有意和原实现不同的地方：原实现整幅原图逐像素抖动后再隔几个像素取一个点，会混叠出条纹、深浅不对，
+//! 反向行的列也和正向行错开；这里先按行距把原图求平均缩成格子，在格子上抖动，每格一个点（见 `dot_points_px`）。
+//! 行距按纸面毫米算（乘上内部缩放和用户缩放），收尾回到带偏移的起点。
 
 use bh_gcode::GenSettings;
 use bh_svg::Path;
 use serde::{Deserialize, Serialize};
 
-use crate::{mm2px, px2mm, slider_map, RasterCanvas};
+use crate::{paper_k, paper_step_px, px2mm, slider_map, RasterCanvas};
+#[cfg(test)]
+use crate::mm2px;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DotMethod {
@@ -67,79 +73,100 @@ const DIFF_KERNEL: [[f32; 3]; 5] = [
     [0.0, 0.0, 0.0],
 ];
 
-/// 生成毫米坐标下的打点序列 `[x, y]`（原点左上，y 向下，正值毫米）。
-pub fn dot_points_mm(img: &RasterCanvas, opts: &DotOpts) -> Vec<[f32; 2]> {
+/// 格子最多这么多个（4000×4000），再多 G-code 也没法写；超了就把格子放大。
+const MAX_DOT_CELLS: usize = 16_000_000;
+
+/// 打点位置，单位是原图像素（像素角是整数，`(0,0)` 是左上角），按写的顺序排好（蛇形）。
+///
+/// 以前先在原图每个像素上抖动，再每隔 `step` 个像素取一个点：拜耳矩阵每次只取到同一两个阈值
+/// （50% 灰可能一个点都不出）、误差扩散的误差也被隔点丢掉，出来是混叠条纹、深浅全不对；
+/// 反向行又是从右往左倒数 `step`，和正向行的列对不齐。现在先把原图按格子（边长 = 纸上的行距）
+/// 求平均缩小，在缩小后的格子上抖动，每格最多一个点，点放在格子中心；正反向行用的是同一组格子。
+fn dot_points_px(img: &RasterCanvas, opts: &DotOpts) -> Vec<[f32; 2]> {
     let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || img.dot_gray.len() < w * h {
         return Vec::new();
     }
     let filter_max = slider_map(opts.filter_slider, 0, 100, 0.0, 255.0, true) as i32 as f32;
     let lpm = opts.lines_per_mm.clamp(1, 10) as f32;
-    let step = (mm2px(1.0, opts.dpi) / lpm).round().max(1.0) as usize;
+    let k = paper_k(opts.internal_scale, opts.scale);
+    let mut step = paper_step_px(lpm, opts.dpi, k);
+    let count = |s: f32| ((w as f32 / s).ceil() as usize).max(1).saturating_mul(((h as f32 / s).ceil() as usize).max(1));
+    if !step.is_finite() || step <= 0.0 {
+        step = 1.0;
+    }
+    while count(step) > MAX_DOT_CELLS {
+        step *= 1.25;
+    }
+    let nc = ((w as f32 / step).ceil() as usize).max(1);
+    let nr = ((h as f32 / step).ceil() as usize).max(1);
+    // 每个格子覆盖的原图像素范围 [a, b)；格子比像素还小时取它落在的那个像素
+    let span = |i: usize, n: usize| -> (usize, usize) {
+        let a = ((i as f32 * step) as usize).min(n - 1);
+        let b = (((i + 1) as f32 * step) as usize).clamp(a + 1, n);
+        (a, b)
+    };
+    let cols: Vec<(usize, usize)> = (0..nc).map(|i| span(i, w)).collect();
+    let rows: Vec<(usize, usize)> = (0..nr).map(|j| span(j, h)).collect();
+    // 格子中心（最后一格可能不满，取它实际盖住部分的中点）
+    let center = |i: usize, n: usize| -> f32 { (i as f32 * step + ((i + 1) as f32 * step).min(n as f32)) * 0.5 };
 
-    let mut grid = vec![vec![0.0_f32; h]; w];
-    for (x, col) in grid.iter_mut().enumerate() {
-        for (y, slot) in col.iter_mut().enumerate() {
-            *slot = img.dot_gray_at(x, y) as f32;
+    // grid[j * nc + i]：格子平均灰度
+    let mut grid = vec![0.0_f32; nc * nr];
+    let mut col_sum = vec![0u64; nc];
+    for (j, &(y0, y1)) in rows.iter().enumerate() {
+        col_sum.iter_mut().for_each(|v| *v = 0);
+        for y in y0..y1 {
+            let row = &img.dot_gray[y * w..(y + 1) * w];
+            for (i, &(x0, x1)) in cols.iter().enumerate() {
+                col_sum[i] += row[x0..x1].iter().map(|&g| g as u64).sum::<u64>();
+            }
+        }
+        for (i, &(x0, x1)) in cols.iter().enumerate() {
+            grid[j * nc + i] = col_sum[i] as f32 / ((x1 - x0) * (y1 - y0)) as f32;
         }
     }
 
-    let mut out_mask = vec![vec![0u8; h]; w];
+    let mut out_mask = vec![0u8; nc * nr];
     match opts.method {
         DotMethod::OrderedBayer => {
             let denom = 65.0_f32;
-            for y in 0..h {
-                for x in 0..w {
-                    if grid[x][y] <= filter_max {
-                        let thr = (BAYER_8X8[x % 8][y % 8] / denom) * 255.0;
-                        out_mask[x][y] = u8::from(grid[x][y] <= thr);
+            for j in 0..nr {
+                for i in 0..nc {
+                    let g = grid[j * nc + i];
+                    if g <= filter_max {
+                        let thr = (BAYER_8X8[i % 8][j % 8] / denom) * 255.0;
+                        out_mask[j * nc + i] = u8::from(g <= thr);
                     }
                 }
             }
         }
         DotMethod::ErrorDiffusion => {
-            let mut y = 0usize;
-            while y < h {
-                for x in 0..w {
-                    if grid[x][y] <= filter_max {
-                        let q = if grid[x][y] > 127.5 { 255.0 } else { 0.0 };
-                        let err = grid[x][y] - q;
-                        for (ky, _) in DIFF_KERNEL[0].iter().enumerate() {
-                            let ny = y + ky;
-                            if ny < h {
-                                for kx in -2isize..=2 {
-                                    let nx = x as isize + kx;
-                                    if nx >= 0 && (nx as usize) < w {
-                                        grid[nx as usize][ny] += err * DIFF_KERNEL[(kx + 2) as usize][ky];
-                                    }
-                                }
+            // 蛇形：偶数行从左往右、奇数行从右往左，误差核跟着左右翻
+            for j in 0..nr {
+                let rev = j % 2 == 1;
+                for n in 0..nc {
+                    let i = if rev { nc - 1 - n } else { n };
+                    let g = grid[j * nc + i];
+                    if g > filter_max {
+                        continue;
+                    }
+                    let q = if g > 127.5 { 255.0 } else { 0.0 };
+                    let err = g - q;
+                    for (ky, _) in DIFF_KERNEL[0].iter().enumerate() {
+                        let ny = j + ky;
+                        if ny >= nr {
+                            continue;
+                        }
+                        for kx in -2isize..=2 {
+                            let nx = if rev { i as isize - kx } else { i as isize + kx };
+                            if nx >= 0 && (nx as usize) < nc {
+                                grid[ny * nc + nx as usize] += err * DIFF_KERNEL[(kx + 2) as usize][ky];
                             }
                         }
-                        out_mask[x][y] = u8::from(q == 0.0);
                     }
+                    out_mask[j * nc + i] = u8::from(q == 0.0);
                 }
-                if y + 1 < h {
-                    let y2 = y + 1;
-                    for x in (0..w).rev() {
-                        if grid[x][y2] <= filter_max {
-                            let q = if grid[x][y2] > 127.5 { 255.0 } else { 0.0 };
-                            let err = grid[x][y2] - q;
-                            for (ky, _) in DIFF_KERNEL[0].iter().enumerate() {
-                                let ny = y2 + ky;
-                                if ny < h {
-                                    for kx in -2isize..=2 {
-                                        let nx = x as isize - kx;
-                                        if nx >= 0 && (nx as usize) < w {
-                                            grid[nx as usize][ny] += err * DIFF_KERNEL[(kx + 2) as usize][ky];
-                                        }
-                                    }
-                                }
-                            }
-                            out_mask[x][y2] = u8::from(q == 0.0);
-                        }
-                    }
-                }
-                y += 2;
             }
         }
         DotMethod::RandomStipple => {
@@ -152,50 +179,47 @@ pub fn dot_points_mm(img: &RasterCanvas, opts: &DotOpts) -> Vec<[f32; 2]> {
                 let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
                 (v as f32) / ((1u32 << 24) as f32)
             };
-            for y in 0..h {
-                for x in 0..w {
-                    let g = grid[x][y];
-                    if g <= filter_max {
-                        let g_approx = (next_u01() + next_u01() + next_u01() - 1.5) * 1.414;
-                        let sigma = (g * (255.0 - g)).max(0.0).sqrt();
-                        out_mask[x][y] = u8::from(g + g_approx * sigma <= 127.5);
-                    }
+            for (m, &g) in out_mask.iter_mut().zip(&grid) {
+                if g <= filter_max {
+                    let g_approx = (next_u01() + next_u01() + next_u01() - 1.5) * 1.414;
+                    let sigma = (g * (255.0 - g)).max(0.0).sqrt();
+                    *m = u8::from(g + g_approx * sigma <= 127.5);
                 }
             }
         }
     }
 
-    let iscale = if opts.internal_scale.is_finite() && opts.internal_scale > 0.0 { opts.internal_scale } else { 1.0 };
-    let scale = if opts.scale.is_finite() && opts.scale > 0.0 { opts.scale } else { 1.0 };
-    let k = iscale * scale;
     let mut pts = Vec::new();
-    let mut rev = false;
-    let mut y = 0usize;
-    while y < h {
-        let mut x = 0usize;
-        while x < w {
-            let rx = if rev { w - 1 - x } else { x };
-            if out_mask[rx][y] == 1 {
-                pts.push([px2mm(rx as f32 * k, opts.dpi), px2mm(y as f32 * k, opts.dpi)]);
+    for j in 0..nr {
+        let rev = j % 2 == 1;
+        let cy = center(j, h);
+        for n in 0..nc {
+            let i = if rev { nc - 1 - n } else { n };
+            if out_mask[j * nc + i] == 1 {
+                pts.push([center(i, w), cy]);
             }
-            x += step;
         }
-        rev = !rev;
-        y += step;
     }
     pts
 }
 
-/// 将点阵转为画布预览/普通笔绘可用的极短落笔路径（像素坐标，每点 0.15px 短划）。
+/// 生成毫米坐标下的打点序列 `[x, y]`（原点左上，y 向下，正值毫米）。
+pub fn dot_points_mm(img: &RasterCanvas, opts: &DotOpts) -> Vec<[f32; 2]> {
+    let k = paper_k(opts.internal_scale, opts.scale);
+    dot_points_px(img, opts)
+        .into_iter()
+        .map(|[x, y]| [px2mm(x * k, opts.dpi), px2mm(y * k, opts.dpi)])
+        .collect()
+}
+
+/// 将点阵转为画布预览/普通笔绘可用的极短落笔路径（原图像素坐标，每点 0.15px 短划）。
+///
+/// 格子大小按 `opts.scale` × `opts.internal_scale` 算，和 [`dot_points_mm`] / [`dot_machine_points_mm`] 是同一批点；
+/// 调用方再按同样的倍数换成毫米（[`crate::image_tab_to_generator_paths`]）。
 pub fn dot_preview_paths(img: &RasterCanvas, opts: &DotOpts) -> Vec<Path> {
-    let mut unit_opts = opts.clone();
-    unit_opts.internal_scale = 1.0;
-    unit_opts.scale = 1.0;
-    let pts_mm = dot_points_mm(img, &unit_opts);
-    let mut out = Vec::with_capacity(pts_mm.len());
-    for [mx, my] in pts_mm {
-        let px = mm2px(mx, opts.dpi);
-        let py = mm2px(my, opts.dpi);
+    let pts = dot_points_px(img, opts);
+    let mut out = Vec::with_capacity(pts.len());
+    for [px, py] in pts {
         let mut b = bh_svg::jpath::Builder::new();
         b.move_to(px, py);
         let _ = b.line_to(px + 0.15, py);
@@ -223,7 +247,7 @@ fn push_custom_gcode(out: &mut String, raw: &str) {
     }
 }
 
-/// 生成激光/驻留打点专用 G-code（`G21`/`G90`/`F`/`M5`/`M3S0`、`G0`、`S<laser_s>`、`G4 P<dwell>`、`S0`、`M5`、`G90G0 X0Y0`）。
+/// 生成激光/驻留打点专用 G-code（`G21`/`G90`/`F`/`M5`/`M3S0`、`G0`、`S<laser_s>`、`G4 P<dwell>`、`S0`、`M5`、回到起点 `G90G0 X{偏移}Y{偏移}`）。
 pub fn generate_dot_gcode(points_mm: &[[f32; 2]], dwell_sec: f32, laser_s: i32, gs: &GenSettings) -> String {
     let mut out = String::with_capacity(points_mm.len() * 42 + 128);
     push_custom_gcode(&mut out, &gs.start_gcode);
@@ -261,9 +285,22 @@ pub fn generate_dot_gcode(points_mm: &[[f32; 2]], dwell_sec: f32, laser_s: i32, 
     if safe_off_delay > 0.0 {
         out.push_str(&format!("G4 P{}\r\n", bh_serial::javafmt::java_float(safe_off_delay)));
     }
-    out.push_str("G90G0 X0Y0\r\n");
+    out.push_str(&home_line(gs));
+    out.push_str("\r\n");
     push_custom_gcode(&mut out, &gs.end_gcode);
     out
+}
+
+/// 写完回到开头笔所在的地方。开头设零把那里定成 (偏移 X, 偏移 Y)，回 X0Y0 就差一个偏移量，
+/// 连打几页越打越偏。和 `bh_gcode::generate` 的收尾（`home_line`）一样：偏移是 0 时照旧 `G90G0 X0Y0`。
+fn home_line(gs: &GenSettings) -> String {
+    let plain = bh_serial::commands::grbl::home();
+    let (ox, oy) = (gs.offset_x, gs.offset_y);
+    if (ox == 0.0 && oy == 0.0) || !ox.is_finite() || !oy.is_finite() {
+        return plain;
+    }
+    let xy = format!("X{}Y{}", bh_gcode::fmt::decimal3(ox), bh_gcode::fmt::decimal3(oy));
+    plain.replacen("X0Y0", &xy, 1)
 }
 
 /// 将纸面正向打点坐标套用机器 `Axes` 或 `EBB` 坐标变换。
@@ -352,4 +389,96 @@ pub fn generate_dot_gcode_for_dialect(
         })
         .collect();
     bh_gcode::generate(&micro_paths, bh_gcode::Options { near_dst: 0.0, sort: false }, &dot_gs, dialect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> RasterCanvas {
+        let g: Vec<u8> = (0..w * h).map(|i| f(i % w, i / w)).collect();
+        RasterCanvas { width: w, height: h, gray: g.clone(), dot_gray: g, downsample_scale: 1.0 }
+    }
+
+    fn opts(method: DotMethod, lpm: i32) -> DotOpts {
+        DotOpts { method, lines_per_mm: lpm, filter_slider: 0, ..DotOpts::default() }
+    }
+
+    /// 格子数（96dpi、1 倍）。
+    fn cells(img: &RasterCanvas, lpm: i32) -> usize {
+        let s = mm2px(1.0 / lpm as f32, 96);
+        (img.width as f32 / s).ceil() as usize * (img.height as f32 / s).ceil() as usize
+    }
+
+    #[test]
+    fn half_gray_and_fine_pattern_give_half_the_dots() {
+        // 50% 灰、以及 2 像素一周期的黑白细纹（平均也是 50%）：一半左右的格子出点。
+        // 以前隔 4 个像素取一个点，拜耳矩阵每次只取到 2/3/4/1 这几个最小的阈值，50% 灰一个点都不出；
+        // 细纹每次都取到同一种颜色，要么全黑要么全白
+        let gray = canvas(200, 200, |_, _| 128);
+        let stripes = canvas(200, 200, |x, _| if x % 2 == 0 { 0 } else { 255 });
+        let checker = canvas(200, 200, |x, y| if (x + y) % 2 == 0 { 0 } else { 255 });
+        for img in [&gray, &stripes, &checker] {
+            for m in [DotMethod::OrderedBayer, DotMethod::ErrorDiffusion, DotMethod::RandomStipple] {
+                let n = dot_points_mm(img, &opts(m, 1)).len() as f32 / cells(img, 1) as f32;
+                assert!((0.4..=0.6).contains(&n), "{m:?} 出点比例 {n}");
+            }
+        }
+        // 全黑每格一个点，全白一个都没有
+        let black = canvas(100, 60, |_, _| 0);
+        assert_eq!(dot_points_mm(&black, &opts(DotMethod::ErrorDiffusion, 2)).len(), cells(&black, 2));
+        let white = canvas(100, 60, |_, _| 255);
+        assert!(dot_points_mm(&white, &opts(DotMethod::OrderedBayer, 2)).is_empty());
+    }
+
+    #[test]
+    fn dot_pitch_follows_paper_mm_and_rows_line_up() {
+        // 原图一个像素画到纸上 2 倍（PDF/大图内部缩放）× 用户缩放 1.5：每毫米 2 行就是纸上 0.5mm 一个点。
+        // 以前按原图像素取整（1.89 → 2 像素）又不管缩放，点距成了 2px × 3 ≈ 1.59mm
+        let img = canvas(90, 40, |_, _| 0);
+        let o = DotOpts { internal_scale: 2.0, scale: 1.5, ..opts(DotMethod::OrderedBayer, 2) };
+        let pts = dot_points_mm(&img, &o);
+        let row0: Vec<f32> = pts.iter().filter(|p| (p[1] - pts[0][1]).abs() < 1e-4).map(|p| p[0]).collect();
+        assert!(row0.len() > 10);
+        // 最后一格不满，点在它实际盖住部分的中间，不算
+        for w in row0[..row0.len() - 1].windows(2) {
+            assert!(((w[1] - w[0]).abs() - 0.5).abs() < 0.01, "点距 {}", (w[1] - w[0]).abs());
+        }
+        // 蛇形：第二行倒着走，但和第一行是同一组列（以前倒着从右边数步长，列错开）
+        let y1 = pts.iter().map(|p| p[1]).find(|&y| y > pts[0][1] + 1e-3).unwrap();
+        assert!((y1 - pts[0][1] - 0.5).abs() < 0.01, "行距 {}", y1 - pts[0][1]);
+        let mut row1: Vec<f32> = pts.iter().filter(|p| (p[1] - y1).abs() < 1e-4).map(|p| p[0]).collect();
+        assert!(row1[0] > row1[1], "第二行倒着走");
+        row1.reverse();
+        assert_eq!(row0, row1, "正反两行的列要对齐");
+        // 点都在图里（纸上宽 90px × 3 倍）
+        let w_mm = px2mm(90.0 * 3.0, 96);
+        assert!(pts.iter().all(|p| p[0] > 0.0 && p[0] < w_mm));
+        // 预览（原图像素）乘同样的倍数就是机器上的点
+        let pv = dot_preview_paths(&img, &o);
+        assert_eq!(pv.len(), pts.len());
+        for (p, q) in pv.iter().zip(&pts) {
+            assert!((px2mm(p.xy[0] * 3.0, 96) - q[0]).abs() < 1e-3 && (px2mm(p.xy[1] * 3.0, 96) - q[1]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn laser_dot_gcode_returns_to_offset_origin() {
+        let gs = GenSettings {
+            feed_rate: 1500,
+            jog_speed: 3000,
+            tool_on_delay: 0.0,
+            tool_off_delay: 0.0,
+            rotate: 0.0,
+            offset_x: 5.0,
+            offset_y: -3.0,
+            start_gcode: String::new(),
+            end_gcode: String::new(),
+            tip: None,
+        };
+        let g = generate_dot_gcode(&[[1.0, 2.0]], 0.1, 800, &gs);
+        assert!(g.contains("G90G0 X5.000Y-3.000\r\n") && !g.contains("X0Y0"), "{g}");
+        let z = generate_dot_gcode(&[[1.0, 2.0]], 0.1, 800, &GenSettings { offset_x: 0.0, offset_y: 0.0, ..gs });
+        assert!(z.contains("G90G0 X0Y0\r\n"));
+    }
 }

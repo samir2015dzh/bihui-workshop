@@ -1,20 +1,20 @@
 <div align="center">
 
-  <img src="crates/bh-app/icons/128x128.png" alt="Bihui Workshop" width="68" />
+  <img src="crates/bh-slint/assets/128x128.png" alt="Bihui Workshop" width="68" />
 
   # 笔绘工坊 · Bihui Workshop
 
-  **纯 Rust + Tauri v2 构建的手写字库排版、矢量/图像刀路转换与写字机上位机工作室**
+  **纯 Rust + Slint 构建的手写字库排版、造字、矢量/图像刀路转换与写字机上位机工作室**
 
   [English](README.en.md) · [核心功能](#核心功能) · [架构设计](#架构设计) · [快速开始](#快速开始) · [字库与配置](#字库与运行期配置) · [HTTP 接口](#本地-http-自动化接口) · [目录结构](#目录结构) · [常见问题](#常见问题)
 
   ![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
   ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange.svg)
-  ![Tauri](https://img.shields.io/badge/Tauri-v2-24c8db.svg)
-  ![Workspace](https://img.shields.io/badge/Workspace-12%20Crates-0f766e.svg)
+  ![Slint](https://img.shields.io/badge/Slint-1.19-2379f4.svg)
+  ![Workspace](https://img.shields.io/badge/Workspace-16%20Crates-0f766e.svg)
 </div>
 
-> **纯本地、零外联、零外部运行时依赖。** 全工作区由 12 个独立 Rust crate 组成，不依赖 JVM 或 C/C++ 动态库；从单线手写排版、办公文档表格提取、LaTeX 公式与流程图、CAD/SVG/PDF 刀路转换，到多固件串口流控与本地 HTTP 自动化接口，全部在一套原生桌面程序内闭环完成。
+> **默认全在本机运行。** 只有你自己选了云端识图，或在程序里点下载识别模型时才会联网。 全工作区由 16 个 Rust crate 组成，原生界面，不需要浏览器内核；从单线手写排版、办公文档表格提取、LaTeX 公式与流程图、CAD/SVG/PDF 刀路转换，到多固件串口流控与本地 HTTP 自动化接口，全部在一套原生桌面程序内闭环完成。
 
 ---
 
@@ -26,6 +26,9 @@
 - **矢量与图像转路径**：
   - 纯 Rust 解析 SVG（含 `<text>` 转系统 TTF 轮廓）与 ASCII/Binary DXF（`$INSUNITS` 单位自动换算、块与阵列展开、样条曲线）。
   - 纯 Rust PDF 光栅化与 6 种图像转刀路算法：波浪图（Squiggle）、骨架细化（Thinning）、边缘轮廓（Edge）、实心排线（Lines）、灰度点阵（Dot）、交叉素描（Sketch）。
+- **图片转线稿与文字识别**：照片、铅笔画转成单线线稿；识图转手写、手写笔记换成自己的字、扫描建表、公式识图、流程图识图。识别可选云端（OpenAI 兼容接口，密钥自备、加密存在本机）或本地模型（程序内下载）。
+- **造字**：电脑或手机上手写录字、打印字帖拍照造字、笔顺整理，写几十到几百个字后补全整套字库。
+- **书写控制**：只写选中的部分、断点续写（开始新页前会先提醒没写完的那页）、静音 / 推荐 / 狂速三档、笔锋、字符变形与连笔、摄像头定位「点哪写哪」。
 - **多固件串口控制与安全调试**：支持 **Grbl**（舵机 / 步进 / 激光 / 反相舵机）、**Marlin**（含 SD 卡目录树与上传）、**K_AT**（自动换纸断点队列）与 **EBB** 协议；内置 `MOCK` 虚拟固件通道，无硬件即可完成全流程联调。
 - **本地 HTTP 自动化接口**：桌面端启动后在 `http://127.0.0.1:8899` 挂载本地接口，支持外部脚本或 AI Agent 读写画布元素、批量顺序排版、溢出行预检、切换页签与撤销/重做。
 - **单线字库双向工具**：内置 `.gfont` 单线手写字库与 AutoCAD `.shp` / `BIGFONT` 双向转换器，以及旧版 v0 `.gfont` 升级工具（同时提供 GUI 面板与无头 CLI 入口）。
@@ -64,7 +67,7 @@ flowchart LR
         GC["bh-gcode<br/>路径排序 & 多方言 G-code"]
         SR["bh-serial<br/>窗口流控 (Grbl/Marlin/K_AT/EBB/MOCK)"]
         AP["bh-api<br/>127.0.0.1:8899 本地 HTTP 接口"]
-        UI["bh-app<br/>Tauri v2 + Web Canvas 工作台"]
+        UI["bh-slint / bh-desk<br/>Slint 原生工作台"]
 
         LY --> GC --> SR
         LY --> UI
@@ -72,11 +75,15 @@ flowchart LR
     end
 ```
 
-### 工作区 12 个 Crate 职责
+### 工作区 16 个 Crate 职责
 
 | Crate | 职责 |
 | --- | --- |
-| [`bh-app`](crates/bh-app) | Tauri v2 + Web Canvas 桌面端、托盘与窗口管理、9 槽位表格自动保存、错误日志落盘及 CLI 字库工具 |
+| [`bh-slint`](crates/bh-slint) | Slint 原生桌面界面：画布、各页签侧栏、弹窗、托盘、主题 |
+| [`bh-desk`](crates/bh-desk) | 桌面端业务层（不依赖界面框架）：排版与出图、书写队列与断点续写、造字、自动备份、错误日志及 CLI 字库工具 |
+| [`bh-ocr`](crates/bh-ocr) | 文字、公式、流程图识别：云端（OpenAI 兼容接口）与本地（ONNX Runtime）共用一套输出 |
+| [`bh-capture`](crates/bh-capture) | 取图：剪贴板、屏幕截图、摄像头 |
+| [`bh-xml`](crates/bh-xml) | 解析 XML 前检查嵌套层数，防止栈溢出 |
 | [`bh-api`](crates/bh-api) | `127.0.0.1:8899` 本地自动化 HTTP 服务（`/ping` `/doc` `/page` `/boxes` `/elements` `/layout` `/open` `/tab` `/undo` `/redo`） |
 | [`bh-layout`](crates/bh-layout) | 笔记 / 文字 / 表格 / 格子四大排版模式、横竖排、流程图渲染与多坐标系变换 |
 | [`bh-gfont`](crates/bh-gfont) | `.gfont` 单线字库读写、57 种派生符号合成、AutoCAD `.shp` 双向转换与可选 v5 运行期解密 |
@@ -93,10 +100,10 @@ flowchart LR
 
 ## 设计原则与安全边界
 
-1. **100% 本地离线运行**：依赖中不包含任何 HTTP 客户端库，无遥测上报、无联网更新检查、无硬件指纹采集或在线授权校验；Tauri CSP 严格限制 `connect-src` 仅允许 `'self'` 与本地 IPC。
+1. **默认本地运行**：无遥测上报、无联网更新检查、无硬件指纹采集或在线授权校验。会联网的只有两处，都要你主动点：云端识图（把图片发给你填的服务）、下载识别模型（核对 SHA-256）。手机录字只在局域网临时开一个带一次性口令的端口，关窗即停。
 2. **默认不触碰物理硬件**：桌面端启动时默认不自动打开任何物理串口（`auto_connect=false`），并提供 `MOCK` 虚拟固件通道用于离线调试与回归测试。
 3. **开放字库格式优先**：默认读写开放、无加密的 **v4 `.gfont`** 格式；开源仓库不内置任何专有字库密钥，如有读取自有加密 v5 `.gfont` 的需求，仅在运行期由用户通过环境变量或本地忽略文件自行注入。
-4. **可验证与防崩溃**：全工作区覆盖 **234 项** 单元、集成及 `proptest` 属性测试，并为解析密集型模块提供 6 个 `cargo-fuzz` 目标；设置 ZIP 还原内置 Zip Slip 路径穿越校验，表格页内置 9 槽位自动保存与错误日志轮转。
+4. **可验证与防崩溃**：全工作区覆盖 近 **700 项** 单元、集成及 `proptest` 属性测试，并为解析密集型模块提供 6 个 `cargo-fuzz` 目标；设置 ZIP 还原内置 Zip Slip 路径穿越校验，表格页内置 9 槽位自动保存与错误日志轮转。
 
 ---
 
@@ -105,10 +112,7 @@ flowchart LR
 ### 环境要求
 
 - **Rust 工具链**（Edition 2021，建议最新稳定版 `rustc` / `cargo`）
-- **Tauri v2 对应平台系统依赖**：
-  - Windows：MSVC 构建工具 + Microsoft Edge WebView2（Windows 10/11 通常已自带）
-  - macOS：Xcode Command Line Tools
-  - Linux：WebKitGTK 及 Tauri v2 基础开发库
+- **Windows 10/11** 与 MSVC 构建工具（桌面端用到 Windows 自带的取图、联网和加密接口，暂不支持 macOS / Linux）
 
 ### 1. 克隆与验证
 
@@ -127,25 +131,25 @@ cargo test --workspace
 
 ```bash
 # 启动桌面端（默认不打开物理串口，后台挂载 http://127.0.0.1:8899）
-cargo run -p bh-app
+cargo run -p bh-slint
 
 # 构建优化后的发布版可执行文件
-cargo build --release -p bh-app
+cargo build --release -p bh-slint
 ```
 
 ### 3. 命令行字库转换工具（无头模式）
 
-`bh-app` 内置三个命令行子命令，适合批量脚本化处理字库：
+`bh-slint` 内置三个命令行子命令，适合批量脚本化处理字库：
 
 ```bash
 # AutoCAD .shp 转 .gfont（默认输出开放无加密 v4）
-cargo run -p bh-app -- shptool input.shp -o output.gfont --name "工程单线体" --author "CAD" --baseline 30
+cargo run -p bh-slint -- shptool input.shp -o output.gfont --name "工程单线体" --author "CAD" --baseline 30
 
 # .gfont 转 AutoCAD BIGFONT (.shp)
-cargo run -p bh-app -- gfonttool input.gfont -o output.shp --size 96 --baseline 30
+cargo run -p bh-slint -- gfonttool input.gfont -o output.shp --size 96 --baseline 30
 
 # 旧版 v0 明文字库升级转换
-cargo run -p bh-app -- oldtool legacy_v0.gfont -o upgraded.gfont
+cargo run -p bh-slint -- oldtool legacy_v0.gfont -o upgraded.gfont
 ```
 
 ### 4. 高强度模糊测试（可选）
@@ -224,11 +228,16 @@ curl http://127.0.0.1:8899/doc
 
 ```text
 bihui-workshop/
-├── Cargo.toml                 # Cargo 工作区定义（12 个 crate，统一 GPL-3.0-or-later）
+├── Cargo.toml                 # Cargo 工作区定义（16 个 crate，统一 GPL-3.0-or-later）
 ├── config/
-│   └── default.properties     # 默认运动参数与出厂配置模板（auto_connect=false）
+│   ├── default.properties     # 默认运动参数与出厂配置模板（auto_connect=false）
+│   └── hanzi/                 # 标准笔顺数据（Arphic Public License）
 ├── crates/
-│   ├── bh-app/                # Tauri v2 桌面端、图标资源与 Web Canvas 前端（ui/）
+│   ├── bh-slint/              # Slint 桌面端：界面、图标资源（ui/）
+│   ├── bh-desk/               # 桌面端业务层，不依赖界面框架
+│   ├── bh-ocr/                # 文字、公式、流程图识别（云端 / 本地）
+│   ├── bh-capture/            # 剪贴板、截图、摄像头取图
+│   ├── bh-xml/                # XML 嵌套层数检查
 │   ├── bh-api/                # 127.0.0.1:8899 本地 HTTP 自动化接口
 │   ├── bh-config/             # 机器配置模型、~/.bihui-workshop 管理与设置 ZIP 备份
 │   ├── bh-dxf/                # ASCII / Binary DXF 解析与刀路转换
@@ -240,6 +249,7 @@ bihui-workshop/
 │   ├── bh-layout/             # 四大排版模式、流程图渲染与坐标变换
 │   ├── bh-serial/             # Grbl / Marlin / K_AT / EBB 串口流控与 MOCK 通道
 │   └── bh-svg/                # SVG 矢量解析、TTF 轮廓提取与曲线展平/简化
+├── scripts/                   # 笔顺数据打包脚本
 ├── fuzz/                      # 6 个 cargo-fuzz (libfuzzer-sys) 模糊测试目标
 ├── LICENSE                    # GNU GPL v3.0 原文
 ├── README.md                  # 简体中文文档
@@ -251,7 +261,7 @@ bihui-workshop/
 ## 常见问题
 
 **Q：手头没有物理写字机，可以体验和测试吗？**
-可以。软件启动默认不打开任何物理串口；在连接面板中选择 `MOCK` 虚拟端口即可模拟 Grbl / Marlin / K_AT / EBB 完整握手、窗口流控、进度追踪与参数读写，所有排版、矢量转换与 G-code 导出功能均可完全离线使用。
+可以。软件启动默认不打开任何物理串口；在连接面板中选择 `MOCK` 虚拟端口即可模拟 Grbl / Marlin / K_AT / EBB 完整握手、窗口流控、进度追踪与参数读写，所有排版、矢量转换与 G-code 导出功能均可离线使用。
 
 **Q：软件启动后字库列表为空怎么办？**
 本开源仓库不包含任何商业字库文件。你可以：
@@ -266,3 +276,5 @@ bihui-workshop/
 ## 开源协议
 
 本项目基于 **[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE)** 协议开源，详见根目录 [LICENSE](LICENSE) 文件。
+
+`config/hanzi/medians.bin` 由 [Make Me a Hanzi](https://github.com/skishore/makemeahanzi) 的数据抽取而来，按 [Arphic Public License](config/hanzi/ARPHICPL.TXT) 发布，不在 GPL 范围内。识别模型不随仓库分发，由程序从 Hugging Face 下载，许可见各模型主页。

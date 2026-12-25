@@ -1,4 +1,4 @@
-//! 格子页排版：逐行+ `g.a.a(String, data.a, List, Map, int, int, Map)`+ `e.c`。
+//! 格子页排版：逐行、逐格。
 //!
 //! 格子页按行列方格逐字放置，带中文标点占格偏置、行首避头尾（`《（“` 不在行末单独留格，`。，、？！》）”…` 挂在行末格外），
 //! 支持按段落设置每行开头空若干格（`lineOffset`），多页自动切分与多页导出。
@@ -7,11 +7,11 @@ use std::collections::HashMap;
 
 use bh_config::model::{GridTemplate, LineAlign, PageInfo, WordContentFormat};
 use bh_config::DefaultConfig;
-use bh_gcode::Path;
+use bh_gcode::{Path, Src};
 use serde::{Deserialize, Serialize};
 
 use crate::geom;
-use crate::layout::{in_set, Ctx, FontPick};
+use crate::layout::{char_kind, in_set, Ctx, FontPick};
 use crate::page::Canvas;
 
 const SET_D: &str = "。，、：,";
@@ -98,33 +98,30 @@ pub fn prepare_grid_content(raw: &str, fmt: &WordContentFormat, cols: i32) -> (S
     if fmt.auto_gp {
         let parts = java_split_lf(raw);
         content.clear();
-        for part in parts {
+        for (i, part) in parts.iter().enumerate() {
             let trimmed = part.trim_start_matches(|c: char| (c as u32) <= (' ' as u32));
-            if !content.is_empty() {
+            // 段与段之间一律补 \n。原实现只在 content 非空时补，开头的空行会被吞掉
+            if i > 0 {
                 content.push('\n');
             }
             content.push_str(trimmed);
         }
 
-        let raw_u16: Vec<u16> = raw.encode_utf16().collect();
-        let mut search_from = 0usize;
-        loop {
-            let found = raw_u16[search_from..].iter().position(|&u| u == '\n' as u16).map(|p| search_from + p);
-            match found {
-                Some(idx) => {
-                    line_offset.insert((idx + 1) as i32, fmt.gp_num);
-                    search_from = idx + 1;
-                }
-                None => {
-                    line_offset.insert(0, fmt.gp_num);
-                    break;
-                }
+        // 段首下标按拼好的 content 算（排版时拿 content 的下标查这张表）。原实现按原文 raw 算：
+        // 原文每段开头的空格被去掉、开头空行被吞掉后下标就错位了，后面的段落首行不缩进，
+        // 反而在某一行中间多空几格
+        let content_u16: Vec<u16> = content.encode_utf16().collect();
+        line_offset.insert(0, fmt.gp_num);
+        for (i, &u) in content_u16.iter().enumerate() {
+            if u == '\n' as u16 {
+                line_offset.insert((i + 1) as i32, fmt.gp_num);
             }
         }
     }
 
-    let raw_u16: Vec<u16> = raw.encode_utf16().collect();
-    let first_len = raw_u16.iter().position(|&u| u == '\n' as u16).unwrap_or(raw_u16.len()) as i32;
+    // 首行长度按实际排的 content 算（自动段落时开头空格已去掉）
+    let content_u16: Vec<u16> = content.encode_utf16().collect();
+    let first_len = content_u16.iter().position(|&u| u == '\n' as u16).unwrap_or(content_u16.len()) as i32;
     match fmt.first_line_align.unwrap_or(LineAlign::Left) {
         LineAlign::Left => {
             line_offset.insert(0, 0);
@@ -169,6 +166,8 @@ pub fn layout_grid_all_with_row_offsets(
     if tpl.f <= 0 || tpl.g <= 0 {
         return GridPages { pages_px, line_infos };
     }
+    // 全文只编码一次；原实现每排一页都把全文转一遍，长文本分页是 O(字数 × 页数)
+    let t: Vec<u16> = content.encode_utf16().collect();
     let mut next_idx = 0i32;
     let mut page_no = 0i32;
     loop {
@@ -176,7 +175,7 @@ pub fn layout_grid_all_with_row_offsets(
         let mut page_paths = Vec::new();
         next_idx = layout_grid_page_inner(
             ctx,
-            content,
+            &t,
             tpl,
             &mut page_paths,
             line_offset,
@@ -191,11 +190,16 @@ pub fn layout_grid_all_with_row_offsets(
         if next_idx == -1 || next_idx <= prev_idx {
             break;
         }
+        // 剩下的全是空格、回车：不为它们多出一张空白页
+        let blank = |c: &u16| char::from_u32(*c as u32).is_some_and(char::is_whitespace);
+        if !crate::word::java_quirks() && t[next_idx as usize..].iter().all(blank) {
+            break;
+        }
     }
     GridPages { pages_px, line_infos }
 }
 
-/// 对应 `g.a.a(String, data.a, List, Map, int, int, Map)`：排单页方格，返回下一页起始字符下标（排完返回 -1）。
+/// 排单页方格，返回下一页起始字符下标（排完返回 -1）。
 #[allow(clippy::too_many_arguments)]
 pub fn layout_grid_page(
     ctx: &mut Ctx,
@@ -209,13 +213,14 @@ pub fn layout_grid_page(
     d: &DefaultConfig,
 ) -> i32 {
     let empty = HashMap::new();
-    layout_grid_page_inner(ctx, content, tpl, out, line_offset, &empty, start_idx, page_idx, line_infos, d)
+    let t: Vec<u16> = content.encode_utf16().collect();
+    layout_grid_page_inner(ctx, &t, tpl, out, line_offset, &empty, start_idx, page_idx, line_infos, d)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn layout_grid_page_inner(
     ctx: &mut Ctx,
-    content: &str,
+    t: &[u16],
     tpl: &GridTemplate,
     out: &mut Vec<Path>,
     line_offset: &HashMap<i32, i32>,
@@ -245,8 +250,7 @@ fn layout_grid_page_inner(
     let cell_min = if cell_w <= cell_h { cell_w } else { cell_h };
     let fsz = pi.font_size;
 
-    let t: Vec<u16> = content.encode_utf16().collect();
-    let mut idx = start_idx.max(0) as usize;
+    let mut idx = (start_idx.max(0) as usize).min(t.len());
 
     for row in 0..tpl.g {
         let global_line = row + page_idx * tpl.g;
@@ -261,7 +265,9 @@ fn layout_grid_page_inner(
         let row_start = idx as i32;
         let mut col = 0i32;
         let mut cx = 0.0_f32;
-        let cy = row as f32 * (cell_h + row_gap) + cell_h / 2.0_f32;
+        let cy0 = row as f32 * (cell_h + row_gap) + cell_h / 2.0_f32;
+        let wave = crate::morph::Wave::new(ctx, global_line, cell_h, false);
+        let dy = |col: i32| cy0 + wave.at(col as f32 * (cell_w + col_gap));
 
         while col < tpl.f && idx != t.len() {
             let prev_skip = skip;
@@ -274,23 +280,25 @@ fn layout_grid_page_inner(
                     col -= 1;
                     break;
                 }
-                if col == tpl.f - 1 && in_set(ch, SET_J) {
-                    if idx == t.len() {
-                        return -1;
-                    }
+                // 开引号/开括号落在最后一列，和下一个字挤进同一格。它已经是全文最后一个字时没有下一个字，
+                // 按普通字放进这一格
+                if col == tpl.f - 1 && in_set(ch, SET_J) && idx < t.len() {
                     let next_ch = t[idx];
                     cx = col as f32 * (cell_w + col_gap) + cell_w / 2.0_f32;
-                    if let Some(p) = place_grid_char(ctx, &mut fonts, next_ch, fsz, cell_min, cx, cy, cell_w, cell_h) {
+                    if let Some(mut p) = place_grid_char(ctx, &mut fonts, next_ch, fsz, cell_min, cx, dy(col), cell_w, cell_h) {
+                        p.src = Src::new(char_kind(next_ch), idx);
                         out.push(p);
                     }
                     let open_ch = t[idx - 1];
-                    if let Some(p) = place_grid_char(ctx, &mut fonts, open_ch, fsz, cell_min, cx - cell_w / 3.0_f32, cy, cell_w, cell_h) {
+                    if let Some(mut p) = place_grid_char(ctx, &mut fonts, open_ch, fsz, cell_min, cx - cell_w / 3.0_f32, dy(col), cell_w, cell_h) {
+                        p.src = Src::new(char_kind(open_ch), idx - 1);
                         out.push(p);
                     }
                     idx += 1;
                 } else {
                     cx = col as f32 * (cell_w + col_gap) + cell_w / 2.0_f32;
-                    if let Some(p) = place_grid_char(ctx, &mut fonts, ch, fsz, cell_min, cx, cy, cell_w, cell_h) {
+                    if let Some(mut p) = place_grid_char(ctx, &mut fonts, ch, fsz, cell_min, cx, dy(col), cell_w, cell_h) {
+                        p.src = Src::new(char_kind(ch), idx - 1);
                         out.push(p);
                     }
                 }
@@ -316,7 +324,8 @@ fn layout_grid_page_inner(
         if col == tpl.f && idx < t.len() {
             let peek = t[idx];
             if in_set(peek, SET_I) {
-                if let Some(p) = place_grid_char(ctx, &mut fonts, peek, fsz, cell_min, cx + cell_w, cy, cell_w, cell_h) {
+                if let Some(mut p) = place_grid_char(ctx, &mut fonts, peek, fsz, cell_min, cx + cell_w, dy(col), cell_w, cell_h) {
+                    p.src = Src::new(char_kind(peek), idx);
                     out.push(p);
                 }
                 idx += 1;
@@ -352,6 +361,10 @@ fn place_grid_char(
     geom::scale(&mut p, sx, sy);
     let rot = ctx.rand_range(&fs.random_rotate);
     geom::rotate_about(&mut p, rot, 0.0, 0.0);
+    if fs.morph.is_some() {
+        let cur = ctx.fonts.font(fid).cursive();
+        crate::morph::glyph(ctx, &mut p, d * s, char_kind(ch) == bh_gcode::path::SrcKind::Text, cur, (cx * 8.0) as i64 ^ ((cy as i64) << 20));
+    }
     let q = geom::bounds(&p);
     geom::translate(&mut p, -q.a, -q.b);
     if q.width().is_nan() {
@@ -372,4 +385,66 @@ fn place_grid_char(
     }
     geom::simplify(&mut p, ctx.fs.simple);
     Some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fontlib::FontLib;
+    use crate::rng::Rngs;
+    use bh_config::model::FontsSetData;
+
+    fn auto_gp(gp_num: i32) -> WordContentFormat {
+        let mut f = WordContentFormat::defaults(&DefaultConfig::default());
+        f.auto_gp = true;
+        f.gp_num = gp_num;
+        f.first_line_align = Some(LineAlign::Left);
+        f
+    }
+
+    /// 自动段落：段首缩进表的下标按拼好的正文算，开头的空行保留。
+    #[test]
+    fn auto_paragraph_offsets_follow_content() {
+        let (content, off) = prepare_grid_content("\n  段一\n  段二", &auto_gp(2), 8);
+        assert_eq!(content, "\n段一\n段二");
+        assert_eq!(off.get(&4), Some(&2), "第二段（content 下标 4）应缩进");
+        assert_eq!(off.get(&1), Some(&2));
+        assert_eq!(off.get(&0), Some(&0), "首行左对齐不缩进");
+        // 原文每段开头的空格去掉后，后面段落的下标往前挪
+        let (content, off) = prepare_grid_content("静夜思\n  床前明月光\n  疑是地上霜", &auto_gp(2), 8);
+        assert_eq!(content, "静夜思\n床前明月光\n疑是地上霜");
+        let mut keys: Vec<i32> = off.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![0, 4, 10]);
+    }
+
+    /// 文末最后一个字是开引号且落在最后一列：照常写进这一格，这一行的行信息也记下。
+    #[test]
+    fn trailing_open_quote_in_last_column_is_kept() {
+        let d = DefaultConfig::default();
+        let dir = crate::testkit::font_dir("gridquote", "甲乙“");
+        let mut fonts = FontLib::open(&dir).unwrap();
+        let mut rng = Rngs::with_seed(3);
+        let fs = FontsSetData::defaults(&d);
+        let mut pi = PageInfo::defaults(&d);
+        pi.font_size = 90.0;
+        pi.font_path = Some(vec!["test.gfont".into()]);
+        let mut tpl = GridTemplate::defaults(&d);
+        tpl.b = 30.0;
+        tpl.c = 20.0;
+        tpl.f = 3;
+        tpl.g = 2;
+        tpl.h = Some(pi);
+        let mut ctx = Ctx { fonts: &mut fonts, rng: &mut rng, fs: &fs, dpi: 96 };
+        let r = layout_grid_all(&mut ctx, "甲乙“", &tpl, &HashMap::new(), &d);
+        // 正好写满一页（3 × 2 格），后面多几个回车、空格：还是一页；后面有字就照样翻页
+        for (tail, pages) in [("", 1), ("\n", 1), ("\n\n", 1), ("\n\n\n \u{3000}\n", 1), ("\n\n乙", 2)] {
+            let t = format!("甲乙甲乙甲乙{tail}");
+            assert_eq!(layout_grid_all(&mut ctx, &t, &tpl, &HashMap::new(), &d).page_count(), pages, "{t:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.page_count(), 1);
+        assert_eq!(r.pages_px[0].len(), 3, "开引号丢了");
+        assert_eq!(r.line_infos.get(&0).map(|l| l.char_count), Some(3));
+    }
 }

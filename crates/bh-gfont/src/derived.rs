@@ -151,7 +151,7 @@ pub fn glyph(font: &mut GFont, ch: u16) -> Option<Glyph> {
     None
 }
 
-/// 取真字形并检查 `a()` 能正常走完（会调 `g.a()`，数组越界抛 RuntimeException 跳下一个候选）。
+/// 取真字形并检查 `a()` 能正常走完。
 fn base(font: &mut GFont, ch: u16) -> Option<Shape> {
     let g = if font.real_has(ch) {
         font.real_glyph(ch).ok().flatten()?

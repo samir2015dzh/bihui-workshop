@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 
 use bh_config::model::{FontsSetData, LineAlign, PageInfo, WordContentFormat};
-use bh_gcode::Path;
+use bh_gcode::{Path, Src, SrcKind};
 
 use crate::fontlib::FontLib;
 use crate::geom::{self, Rect};
 use crate::jchar::{is_letter_or_digit, is_space_char, java_trim_is_empty};
+use crate::morph::{self, Wave};
 use crate::rng::Rngs;
 
 /// 不放到行首的标点。
@@ -35,7 +36,7 @@ impl Ctx<'_> {
         v / self.dpi.max(1) as f32 * 25.4_f32
     }
 
-    /// `g.a.a(float[])`：上下限相等直接返回（不抽随机数），否则在两者之间取随机值；数组不足 2 项时安全回退。
+    /// 上下限相等直接返回（不抽随机数），否则在两者之间取随机值；数组不足 2 项时安全回退。
     pub(crate) fn rand_range(&mut self, r: &Option<Vec<f32>>) -> f32 {
         let (mut lo, mut hi) = match r.as_deref() {
             Some(&[a, b, ..]) => (a, b),
@@ -82,8 +83,9 @@ impl FontPick {
         let chance = pi.font_chance.as_ref().map(|fc| {
             let mut m = HashMap::new();
             for (i, &id) in list.iter().enumerate() {
-                // k.put(a.get(i), fontChance[i])，下标按加载成功的列表算
-                m.insert(id, fc.get(i).copied().unwrap_or(0));
+                // 原实现：k.put(a.get(i), fontChance[i])，下标按加载成功的列表算
+                // 负的比例在加权抽签里永远抽不中，全是负数时整个字会丢；当 0 处理（和全 0 一样平均抽）
+                m.insert(id, fc.get(i).copied().unwrap_or(0).max(0));
             }
             m
         });
@@ -93,7 +95,6 @@ impl FontPick {
         FontPick { list, chance, memo: HashMap::new() }
     }
 
-    /// 。
     pub(crate) fn pick(&mut self, ctx: &mut Ctx, ch: u16) -> Option<usize> {
         if self.list.is_empty() {
             return None;
@@ -171,9 +172,20 @@ pub fn indent_paragraphs(text: &str, gp_num: i32, all: bool) -> String {
     out
 }
 
-/// 跳过换行（）。
+/// 跳过换行。
+///
+/// 后面全是换行时返回 `text.len()`：否则文末换行正好落在页末时，下一页从这个换行开始排，
+/// 多出一张什么都没有的空白页。
 fn skip_newlines(text: &[u16], from: usize) -> usize {
-    (from..text.len()).find(|&i| text[i] != '\r' as u16 && text[i] != '\n' as u16).unwrap_or(from)
+    (from..text.len()).find(|&i| text[i] != '\r' as u16 && text[i] != '\n' as u16).unwrap_or(text.len())
+}
+
+/// 英文单词里的字：ASCII 和拉丁、希腊、西里尔字母数字。汉字、假名等不算，它们每个字之间都能断行。
+///
+/// 原实现用 `Character.isLetterOrDigit`，汉字也算字母，汉字和英文数字连成一个“词”，于是「，2025年全国…」
+/// 整串挪到下一行、行尾留大段空白，或者「使用Python编程」里的英文被从中间拆开。
+pub(crate) fn is_word_unit(c: u16) -> bool {
+    c < 0x0530 && is_letter_or_digit(c)
 }
 
 /// 连字符 / 撇号前后都是 ASCII 字母数字时算词的一部分。
@@ -186,7 +198,7 @@ fn word_joiner(text: &[u16], i: usize) -> bool {
         return false;
     }
     let (a, b) = (text[i - 1], text[i + 1]);
-    a < 128 && is_letter_or_digit(a) && b < 128 && is_letter_or_digit(b)
+    is_word_unit(a) && is_word_unit(b)
 }
 
 /// 首行缩进量（）：先把首行单独排一遍（消耗随机数），再按对齐方式算。
@@ -205,8 +217,10 @@ pub fn first_line_offset(ctx: &mut Ctx, pi: &PageInfo, text: &str, fmt: &WordCon
     let q = geom::bounds_all(&glyphs);
     let avail = ctx.mm2px(pi.page_width - pi.left_gap - pi.right_gap);
     let used = q.width() + q.a.max(0.0) + ctx.mm2px(pi.space);
-    match fmt.first_line_align.unwrap_or(LineAlign::Left) {
+    let off = match fmt.first_line_align.unwrap_or(LineAlign::Left) {
         LineAlign::Left => 0.0,
+        // 第一段超过一行时 used 是按整张纸宽（边距 0）排出来的，比可写宽度还宽，算出来是负数，
+        // 第一行就从左边距外面开始写；下面统一夹到 [0, avail]
         LineAlign::Right => avail - used - 1.0,
         LineAlign::Center => (avail - used) / 2.0,
         LineAlign::Tab => {
@@ -214,12 +228,13 @@ pub fn first_line_offset(ctx: &mut Ctx, pi: &PageInfo, text: &str, fmt: &WordCon
             if ind.is_empty() {
                 return 0.0;
             }
-            // 跳过开头的空格和 tab，取到第一个实字（含）为止
+            // 跳过开头的空白和 tab，取到第一个实字（含）为止。原实现只跳 ASCII 空格，正文用全角空格「　　」
+            // 开头时取到的全是空白、排不出字形，包围盒是 NaN，整段的 x 跟着变 NaN，第一段全丢
             let mut k = 0;
             while k < ind.len() {
                 let c = ind[k];
                 k += 1;
-                if c == ' ' as u16 {
+                if is_space_char(c) {
                     continue;
                 }
                 if c != '\t' as u16 {
@@ -231,6 +246,15 @@ pub fn first_line_offset(ctx: &mut Ctx, pi: &PageInfo, text: &str, fmt: &WordCon
             layout_utf16(ctx, &ind[..end], &pi0, &mut glyphs, 0.0);
             geom::bounds_all(&glyphs).a - q.a
         }
+    };
+    // 首行一个字都排不出来（全是空白、字体里没有这些字）时包围盒是 NaN，不缩进
+    if !off.is_finite() {
+        return 0.0;
+    }
+    if avail.is_finite() && avail > 0.0 {
+        off.clamp(0.0, avail)
+    } else {
+        off.max(0.0)
     }
 }
 
@@ -239,6 +263,20 @@ pub fn first_line_offset(ctx: &mut Ctx, pi: &PageInfo, text: &str, fmt: &WordCon
 pub fn layout(ctx: &mut Ctx, text: &str, pi: &PageInfo, out: &mut Vec<Path>, offset: f32) -> i32 {
     let t: Vec<u16> = text.encode_utf16().collect();
     layout_utf16(ctx, &t, pi, out, offset)
+}
+
+/// 和 [`layout`] 一样排版，另外告诉调用方是不是装不下、后面有字被截掉了。
+/// 截断处之后只剩空白和换行不算截断。返回 (排到的字符下标, 是否截断)。
+pub fn layout_checked(ctx: &mut Ctx, text: &str, pi: &PageInfo, out: &mut Vec<Path>, offset: f32) -> (i32, bool) {
+    let t: Vec<u16> = text.encode_utf16().collect();
+    let used = layout_utf16(ctx, &t, pi, out, offset);
+    (used, has_ink_after(&t, used))
+}
+
+/// `used` 之后还有没有要写的字（不是空白、换行）。`used` 是 -1（一行都排不下）时从头算。
+pub(crate) fn has_ink_after(t: &[u16], used: i32) -> bool {
+    let from = usize::try_from(used).unwrap_or(0).min(t.len());
+    t[from..].iter().any(|&u| !(u == '\t' as u16 || u == '\r' as u16 || u == '\n' as u16 || is_space_char(u)))
 }
 
 pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Vec<Path>, offset: f32) -> i32 {
@@ -265,7 +303,9 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
         lg = (page_h - top - bottom) / line_num as f32;
         lgo = 0.0;
     }
-    if line_num <= 0 || !lg.is_finite() || lg <= 0.0 || page_w <= left + right {
+    // 框宽是 NaN（元素缺 width）时 `page_w <= left + right` 是 false，查不出来，
+    // 行尾界限也成了 NaN，`x + adv > limit` 永远不成立，整段排成一行冲出纸外；所以先查有限
+    if line_num <= 0 || !lg.is_finite() || lg <= 0.0 || !page_w.is_finite() || !(left + right).is_finite() || page_w <= left + right {
         return -1;
     }
 
@@ -279,12 +319,20 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
     let mut line_start: usize = 0;
     let mut size_after = vec![0usize; t.len() + 1];
     let space_w = lg * (fsz * 0.3_f32 / 100.0_f32);
+    let mut wave = Wave::new(ctx, 0, lg, true);
 
     while idx < t.len() {
         let mut glyph: Option<Path> = None;
         let mut dx = 0.0f32;
         let mut skip_advance = false;
         let ch = t[idx];
+        if ch == '\r' as u16 {
+            // Windows 换行是 \r\n：\r 不占宽、不画、不抽随机数，换行交给后面的 \n。
+            // 原实现把它当成一个没字形的字按空格宽排，行尾多出一个空格宽，可能因此多折一行
+            size_after[idx + 1] = out.len();
+            idx += 1;
+            continue;
+        }
         if ch == '\n' as u16 {
             line_start = idx + 1;
             hyph = 0;
@@ -292,6 +340,7 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
             y += lg + lgo;
             x = left + ctx.rng.jb.times(fs.random_first_pos);
             lines += 1;
+            wave = Wave::new(ctx, lines, lg, true);
             if lines == line_num {
                 idx = skip_newlines(t, idx);
                 break;
@@ -312,6 +361,10 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
                             geom::scale(&mut p, sx, sy);
                             let rot = ctx.rand_range(&fs.random_rotate);
                             geom::rotate_about(&mut p, rot, 0.0, 0.0);
+                            if fs.morph.is_some() {
+                                let cur = ctx.fonts.font(fid).cursive();
+                                morph::glyph(ctx, &mut p, d * s, char_kind(ch) == SrcKind::Text, cur, idx as i64);
+                            }
                             let q: Rect = geom::bounds(&p);
                             let a = if q.width().is_nan() {
                                 space_w
@@ -339,12 +392,14 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
 
             let punct = |c: u16| in_set(c, NO_LINE_START);
             if (!punct(ch) || idx > 0 && punct(t[idx - 1])) && x + adv > limit {
-                if (is_letter_or_digit(ch) || word_joiner(t, idx))
+                // 这次换行有没有把 idx 退到「已经留在本页的字」上（退回词首 / 连字符后，或换行落在空格上）
+                let mut stepped_back = false;
+                if (is_word_unit(ch) || word_joiner(t, idx))
                     && idx > bnd
                     && bnd > 0
                     && bnd - 1 > line_start
                     && bnd < t.len()
-                    && t[bnd] < 128
+                    && is_word_unit(t[bnd])
                 {
                     // 卡在英文单词中间：退回词首，整个词挪到下一行
                     out.truncate(size_after[bnd]);
@@ -352,21 +407,31 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
                     glyph = None;
                     skip_advance = true;
                     hyph = 0;
-                } else if (is_letter_or_digit(ch) || word_joiner(t, idx)) && hyph > bnd && hyph > line_start + 1 && hyph <= idx {
+                    stepped_back = true;
+                } else if (is_word_unit(ch) || word_joiner(t, idx)) && hyph > bnd && hyph > line_start + 1 && hyph <= idx {
                     // 超长词只能强制断：有连字符就断在连字符后
                     out.truncate(size_after[hyph]);
                     idx = hyph - 1;
                     glyph = None;
                     skip_advance = true;
+                    stepped_back = true;
                 } else if is_space_char(ch) {
                     // 换行落在空格上：空格留在上一行
                     skip_advance = true;
+                    stepped_back = true;
                 }
                 x = left + ctx.rng.jb.times(fs.random_first_pos);
                 y += lg + lgo;
                 line_start = idx;
                 lines += 1;
+                wave = Wave::new(ctx, lines, lg, true);
                 if lines == line_num {
+                    // 退回去的那个字（词前的空格/标点、连字符、行尾空格）已经算在本页了：
+                    // 本页的字形留着它（`size_after[bnd]` 含它），下一页再从它开始就会多写一遍或开头多个空格。
+                    // 照没到页末时的走法（循环末尾 idx += 1）先跳过它。原实现没跳，这里有意不同
+                    if stepped_back {
+                        idx += 1;
+                    }
                     idx = skip_newlines(t, idx);
                     break;
                 }
@@ -375,9 +440,10 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
             if let Some(mut p) = glyph {
                 let gx = x + dx;
                 let jitter = ctx.rng.jb.float_range(-fs.random_y, fs.random_y);
-                let gy = y + lg / 4.0_f32 * 3.0_f32 * fs.base_line + jitter * lg;
+                let gy = y + lg / 4.0_f32 * 3.0_f32 * fs.base_line + jitter * lg + wave.at(gx);
                 geom::translate(&mut p, gx, gy);
                 geom::simplify(&mut p, fs.simple);
+                p.src = Src::new(char_kind(ch), idx);
                 out.push(p);
             }
             size_after[idx + 1] = out.len();
@@ -387,7 +453,8 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
             if ch == '-' as u16 && word_joiner(t, idx) {
                 hyph = idx + 1;
             }
-            if !is_letter_or_digit(ch) && !word_joiner(t, idx) {
+            // 不是英文单词里的字（含汉字）就记成词边界：汉字后面随时能断
+            if !is_word_unit(ch) && !word_joiner(t, idx) {
                 bnd = idx + 1;
                 hyph = 0;
             }
@@ -397,7 +464,15 @@ pub(crate) fn layout_utf16(ctx: &mut Ctx, t: &[u16], pi: &PageInfo, out: &mut Ve
     idx as i32
 }
 
-/// `floor(x + 0.5)`，结果饱和到 int。
+/// 字母、数字、汉字算文字，其余算标点符号。
+pub(crate) fn char_kind(c: u16) -> SrcKind {
+    match char::from_u32(c as u32) {
+        Some(ch) if !ch.is_alphanumeric() => SrcKind::Punct,
+        _ => SrcKind::Text,
+    }
+}
+
+/// 原实现 `Math.round(float)`：`floor(x + 0.5)`，结果饱和到 int。
 fn java_round(v: f32) -> i32 {
     if v.is_nan() {
         return 0;
@@ -406,7 +481,7 @@ fn java_round(v: f32) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -415,5 +490,154 @@ mod tests {
         assert_eq!(indent_paragraphs("a\n\nb", 2, false), "a\n\t\t\n\t\tb\n");
         assert_eq!(indent_paragraphs("x", 1, true), "\tx\n");
         assert_eq!(indent_paragraphs("  \n ", 1, false), "");
+    }
+
+    use crate::fontlib::FontLib;
+    use crate::rng::Rngs;
+    use bh_config::DefaultConfig;
+
+    /// 方框字库下每个字正好 8mm 宽：行高 10mm、字宽 0.8 个字号、字距 0；四周无边距，宽 `w_mm`、`lines` 行。
+    pub(crate) fn box_page(w_mm: f32, lines: i32) -> PageInfo {
+        let mut pi = PageInfo::defaults(&DefaultConfig::default());
+        pi.page_width = w_mm;
+        pi.page_height = 10.0 * lines as f32;
+        pi.line_num = lines;
+        pi.font_size = 100.0;
+        pi.space = 0.0;
+        pi.font_path = Some(vec!["test.gfont".into()]);
+        pi
+    }
+
+    /// 行高（像素）。
+    fn lg() -> f32 {
+        10.0 * 0.039_370_08 * 96.0
+    }
+
+    /// 字形所在行号（按字形底边，基线在行内 3/4 处）。
+    fn row_of(p: &Path) -> i32 {
+        (geom::bounds(p).d / lg()).floor() as i32
+    }
+
+    fn row_of_char(out: &[Path], ch: usize) -> i32 {
+        row_of(out.iter().find(|p| p.src.ch as usize == ch).unwrap_or_else(|| panic!("第 {ch} 个字没排出来")))
+    }
+
+    fn with_ctx<R>(tag: &str, chars: &str, f: impl FnOnce(&mut Ctx) -> R) -> R {
+        let dir = crate::testkit::font_dir(tag, chars);
+        let mut fonts = FontLib::open(&dir).unwrap();
+        let mut rng = Rngs::with_seed(7);
+        let fs = FontsSetData::defaults(&DefaultConfig::default());
+        let r = f(&mut Ctx { fonts: &mut fonts, rng: &mut rng, fs: &fs, dpi: 96 });
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    fn fmt(align: LineAlign, gp_num: i32) -> WordContentFormat {
+        let mut f = WordContentFormat::defaults(&DefaultConfig::default());
+        f.auto_gp = false;
+        f.gp_num = gp_num;
+        f.first_line_align = Some(align);
+        f
+    }
+
+    /// 汉字后面随时能断：英文单词只和连着的英文字母数字算一个词，不把前面的汉字也拖下去，也不被从中间拆开。
+    #[test]
+    fn cjk_and_ascii_words_break_separately() {
+        with_ctx("mixwrap", "使用Python编程甲乙丙丁，2025年", |ctx| {
+            // 一行 7 个字：「使用Pytho」放得下，「n」放不下。整个 Python 挪到下一行，「使用」留在上一行
+            let mut out = Vec::new();
+            layout(ctx, "使用Python编程", &box_page(60.0, 3), &mut out, 0.0);
+            assert_eq!(row_of_char(&out, 1), 0);
+            for i in 2..8 {
+                assert_eq!(row_of_char(&out, i), 1, "Python 的第 {} 个字母应在第二行", i - 1);
+            }
+            // 「年」放不下时只把「年」挪走，「2025」留在「，」后面
+            let mut out = Vec::new();
+            layout(ctx, "甲乙，2025年丙丁", &box_page(60.0, 3), &mut out, 0.0);
+            for i in 0..7 {
+                assert_eq!(row_of_char(&out, i), 0, "第 {i} 个字应留在第一行");
+            }
+            assert_eq!(row_of_char(&out, 7), 1);
+        });
+    }
+
+    /// 正文用全角空格开头、首行按 Tab 对齐：缩进量是有限数，第一段照常排出来。
+    #[test]
+    fn tab_first_line_with_fullwidth_spaces() {
+        with_ctx("tabfw", "正文内容", |ctx| {
+            let pi = box_page(100.0, 3);
+            let text = "\u{3000}\u{3000}正文内容";
+            let off = first_line_offset(ctx, &pi, text, &fmt(LineAlign::Tab, 2));
+            assert!(off.is_finite() && off > 0.0, "缩进量 {off}");
+            let mut out = Vec::new();
+            layout(ctx, text, &pi, &mut out, off);
+            assert_eq!(out.len(), 4);
+            assert!(out.iter().all(|p| p.coords.iter().all(|v| v.is_finite())));
+        });
+    }
+
+    /// 首行右对齐/居中而第一段超过一行：第一行不从左边距外面开始写。
+    #[test]
+    fn long_first_paragraph_right_or_center_stays_on_paper() {
+        with_ctx("rightlong", "甲", |ctx| {
+            let mut pi = box_page(90.0, 4);
+            pi.left_gap = 5.0;
+            pi.right_gap = 5.0;
+            let text = "甲".repeat(25);
+            let left_px = ctx.mm2px(5.0);
+            let avail = ctx.mm2px(80.0);
+            for align in [LineAlign::Right, LineAlign::Center] {
+                let off = first_line_offset(ctx, &pi, &text, &fmt(align, 2));
+                assert!((0.0..=avail).contains(&off), "{align:?} 缩进量 {off}");
+                let mut out = Vec::new();
+                layout(ctx, &text, &pi, &mut out, off);
+                let min_x = out.iter().map(|p| geom::bounds(p).a).fold(f32::MAX, f32::min);
+                assert!(min_x >= left_px - 0.01, "{align:?} 最左的字在 {min_x}，左边距 {left_px}");
+            }
+        });
+    }
+
+    /// CRLF 里的 \r 不占宽：两字一行的「甲甲\r\n乙」，乙在第二行。
+    #[test]
+    fn carriage_return_takes_no_width() {
+        with_ctx("crlf", "甲乙", |ctx| {
+            let mut out = Vec::new();
+            let used = layout(ctx, "甲甲\r\n乙", &box_page(18.0, 4), &mut out, 0.0);
+            assert_eq!(used, 5);
+            assert_eq!(row_of_char(&out, 4), 1);
+        });
+    }
+
+    /// 页宽是 NaN（元素缺宽度）时不排（以前查不出来，整段排成一行冲出纸外）。
+    #[test]
+    fn nan_page_width_is_rejected() {
+        with_ctx("nanw", "甲", |ctx| {
+            let mut out = Vec::new();
+            assert_eq!(layout(ctx, "甲甲甲", &box_page(f32::NAN, 2), &mut out, 0.0), -1);
+            assert!(out.is_empty());
+        });
+    }
+
+    /// 出现比例是负数时当 0 处理，字照样排出来（以前整个字丢掉）。
+    #[test]
+    fn negative_font_chance_still_writes() {
+        with_ctx("negchance", "甲", |ctx| {
+            let mut pi = box_page(50.0, 2);
+            pi.font_chance = Some(vec![-5]);
+            let mut out = Vec::new();
+            layout(ctx, "甲甲", &pi, &mut out, 0.0);
+            assert_eq!(out.len(), 2);
+        });
+    }
+
+    /// 装不下时 layout_checked 报截断；只剩空白和换行不算。
+    #[test]
+    fn layout_checked_reports_truncation() {
+        with_ctx("trunc", "甲", |ctx| {
+            let mut out = Vec::new();
+            assert!(layout_checked(ctx, "甲甲甲甲甲", &box_page(18.0, 2), &mut out, 0.0).1);
+            out.clear();
+            assert!(!layout_checked(ctx, "甲甲甲甲\n\n  ", &box_page(18.0, 2), &mut out, 0.0).1);
+        });
     }
 }

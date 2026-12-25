@@ -8,10 +8,12 @@ fn sample_paths() -> Vec<Path> {
         Path {
             coords: vec![0.0, 0.0, 10.0, 0.0, 10.0, 10.0],
             types: vec![0, 1, 1],
+            ..Default::default()
         },
         Path {
             coords: vec![20.0, 5.0, 30.0, 15.0],
             types: vec![0, 1],
+            ..Default::default()
         },
     ]
 }
@@ -27,6 +29,7 @@ fn base_settings() -> GenSettings {
         offset_y: 0.0,
         start_gcode: String::new(),
         end_gcode: String::new(),
+        tip: None,
     }
 }
 

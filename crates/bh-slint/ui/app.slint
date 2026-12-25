@@ -1,0 +1,810 @@
+// 主窗口：顶栏 46 / 工作区 / 状态栏 26；工作区从左到右是导航轨 68、参数栏 298、画布、设备栏 310。
+import { T, U, Op, Cell, FRow, FCard, MenuDef, MenuItemDef, RailItem, QueueRow, FontCard } from "theme.slint";
+import { Ico, Tap, Btn, Tool, TopBtn, Inp, Scroll, SegMini, Chk, Range, Glass, VSep, Lbl } from "widgets.slint";
+import { CardView, RowView } from "form.slint";
+import { StageView } from "stage.slint";
+import { DevicePanel, D } from "device.slint";
+import { AboutSlint, Palette } from "std-widgets.slint";
+
+import { Cv, Gd, CellBox, CvEdit } from "board.slint";
+
+export { T, U, D, Cv, Gd }
+
+// 一行两项里的一项
+component HalfRow inherits Rectangle {
+  in property <string> t;
+  in property <image> i;
+  in property <bool> off;
+  callback clicked;
+  x: 0; height: 100%; border-radius: 7px; opacity: off ? 0.36 : 1;
+  background: hv.has-hover && !off ? T.accent-soft : transparent;
+  property <color> fg: hv.has-hover && !off ? T.accent-text : T.text;
+  hv := Tap { enabled: !off; clicked => { root.clicked(); } }
+  HorizontalLayout {
+    padding-left: 10px; padding-right: 4px; spacing: 7px;
+    VerticalLayout { alignment: center; Ico { source: i; c: fg; } }
+    Text { horizontal-stretch: 1; text: t; font-size: 12px; color: fg; vertical-alignment: center; }
+  }
+}
+
+component MenuRow inherits Rectangle {
+  in property <MenuItemDef> m;
+  in property <bool> ctx;
+  callback clicked;
+  callback clicked2;
+  property <bool> two: m.text2 != "";
+  height: m.sep ? 11px : m.tall ? 46px : ctx ? 29px : 30px;
+  border-radius: 7px;
+  background: !two && ta.has-hover && !m.off && !m.sep ? (m.danger ? T.danger-soft : T.accent-soft) : transparent;
+  animate background { duration: T.still ? 0ms : 140ms; easing: ease; }
+  opacity: !two && m.off ? 0.36 : 1;
+  property <color> fg: m.danger ? T.danger : ta.has-hover && !m.off ? T.accent-text : T.text;
+  ta := Tap { enabled: !m.sep && !m.off && !two; clicked => { root.clicked(); } }
+  if two: HalfRow { width: parent.width / 2 - 1px; t: m.text; i: m.icon; off: m.off; clicked => { root.clicked(); } }
+  if two: HalfRow { x: parent.width / 2 + 1px; width: parent.width / 2 - 1px; t: m.text2; i: m.icon2; off: m.off2; clicked => { root.clicked2(); } }
+  if m.sep: Rectangle { x: 4px; y: 5px; width: parent.width - 8px; height: 1px; background: T.line; }
+  if !m.sep && !two: HorizontalLayout {
+    padding-left: 10px; padding-right: 10px; spacing: 7px;
+    if ctx: VerticalLayout { alignment: center; Ico { source: m.icon; c: fg; } }
+    Text { horizontal-stretch: 1; min-width: 0; text: m.text; wrap: m.tall ? word-wrap : no-wrap; font-size: ctx ? 12px : 12.5px; color: fg; vertical-alignment: center; }
+    if m.check: Text { text: "✓"; font-size: 12.5px; font-weight: 700; color: T.accent-text; vertical-alignment: center; }
+    if m.kbd != "" && ctx: Text { text: m.kbd; font-family: T.mono; font-size: 10.5px; color: T.muted; vertical-alignment: center; }
+    if m.kbd != "" && !ctx: VerticalLayout {
+      alignment: center;
+      Rectangle {
+        height: 16px; border-radius: 4px; border-width: 1px; border-color: T.line; background: T.field;
+        HorizontalLayout { padding-left: 6px; padding-right: 6px; Text { text: m.kbd; font-family: T.mono; font-size: 10.5px; color: T.muted; vertical-alignment: center; } }
+      }
+    }
+  }
+}
+
+component Swatch inherits Rectangle {
+  in property <color> c;
+  in property <string> tip;
+  property <bool> on: T.accent == c;
+  width: 20px; height: 20px;
+  transform-scale: on ? 1.14 : ta.has-hover ? 1.16 : 1;
+  animate transform-scale { duration: 220ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  if on: Rectangle { width: 28px; height: 28px; border-radius: 14px; background: c; }
+  if on: Rectangle { width: 24px; height: 24px; border-radius: 12px; background: T.panel; }
+  Rectangle { width: 20px; height: 20px; border-radius: 10px; background: c; }
+  ta := Tap { tip: root.tip; clicked => { U.act("accent", tip); } }
+}
+
+// 顶栏空白处：拖动窗口，双击最大化 / 还原。按下后挪开几个像素才算拖，免得吃掉双击
+component Grip inherits TouchArea {
+  mouse-cursor: default;
+  property <bool> sent;
+  moved => {
+    if (self.pressed && !sent && (abs((self.mouse-x - self.pressed-x) / 1px) > 3 || abs((self.mouse-y - self.pressed-y) / 1px) > 3)) { sent = true; U.act("win", "drag"); }
+  }
+  changed pressed => { sent = false; }
+  double-clicked => { U.act("win", "max"); }
+}
+
+component WinBtn inherits Rectangle {
+  in property <image> i;
+  in property <string> tip;
+  in property <bool> close;
+  callback clicked;
+  width: 46px;
+  background: !ta.has-hover ? transparent : close ? (ta.pressed ? #c50f1f : #e81123) : T.text.with-alpha(ta.pressed ? 16% : 9%);
+  animate background { duration: T.still ? 0ms : 120ms; easing: ease; }
+  ta := Tap { tip: root.tip; clicked => { root.clicked(); } }
+  Ico { s: 15px; source: i; c: close && ta.has-hover ? white : T.text; }
+}
+
+component MenuPanel inherits Rectangle {
+  in property <MenuDef> d;
+  in property <bool> appearance;
+  callback picked(string);
+  // 窗口矮、放不下时最多这么高，滚轮往下滚
+  in property <length> max-h: 10000px;
+  width: 300px;
+  height: min(body.preferred-height, max-h);
+  Glass { big: true; b: 20px; }
+  TouchArea { mouse-cursor: default; }
+  Flickable {
+  interactive: false;
+  content-height: body.preferred-height;
+  body := VerticalLayout {
+    padding: 7px; alignment: start;
+    for m in d.items: MenuRow { m: m; clicked => { root.picked(m.id); } }
+    if appearance: Text { text: "   工作室主题色"; font-size: 11px; color: T.muted; height: 21px; vertical-alignment: center; }
+    if appearance: HorizontalLayout {
+      padding: 6px; padding-left: 10px; padding-right: 10px; padding-bottom: 4px; spacing: 8px; alignment: start;
+      Swatch { c: #2b59c3; tip: "靛青蓝"; }
+      Swatch { c: #0d8a7b; tip: "松石青"; }
+      Swatch { c: #c2512d; tip: "朱砂赭"; }
+      Swatch { c: #684ce6; tip: "藤萝紫"; }
+      Swatch { c: #9b6b24; tip: "泥金褐"; }
+    }
+  }
+  }
+}
+
+component RailBtn inherits Rectangle {
+  in property <RailItem> r;
+  in property <bool> on;
+  callback clicked;
+  width: 56px; height: 46px; border-radius: 11px;
+  transform-scale: ta.pressed ? 0.94 : 1;
+  animate transform-scale { duration: 200ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  ta := Tap { tip: r.tip; clicked => { root.clicked(); } }
+  property <color> fg: on ? T.accent-text : ta.has-hover ? T.text : T.muted;
+  VerticalLayout {
+    alignment: center; spacing: 3px;
+    HorizontalLayout {
+      alignment: center;
+      Ico { s: 19px; source: r.icon; c: fg; transform-scale: ta.has-hover ? 1.06 : 1; animate transform-scale { duration: 240ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); } }
+    }
+    Text { text: r.short; font-size: 11px; font-weight: on ? 600 : 400; color: fg; horizontal-alignment: center; }
+  }
+}
+
+component FontTile inherits Rectangle {
+  in property <FontCard> f;
+  in property <bool> single;
+  border-radius: 9px; border-width: f.sel ? 2px : 1px;
+  border-color: f.sel ? T.accent : ta.has-hover ? T.line-strong : T.line;
+  background: f.sel ? T.accent-soft : ta.has-hover ? T.panel : T.panel-subtle;
+  ta := Tap { clicked => { U.act("fc-card", f.file); } }
+  VerticalLayout {
+    padding: 9px; padding-left: 11px; padding-right: 11px; spacing: 5px; alignment: start;
+    HorizontalLayout {
+      spacing: 4px; height: 20px;
+      Text { text: f.name; font-size: 12px; font-weight: 600; color: T.text; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+      VerticalLayout { alignment: center; Rectangle { height: 17px; border-radius: 4px; border-width: 1px; border-color: T.line; background: T.panel; HorizontalLayout { padding-left: 6px; padding-right: 6px; Text { text: f.badge; font-size: 10px; color: T.muted; vertical-alignment: center; } } } }
+      Tool { i: @image-url("icons/trash.svg"); s: 12px; box: 20px; tip: "删除此字体文件"; clicked => { U.act("fc-del", f.file); } }
+    }
+    Rectangle {
+      height: 36px; border-radius: 6px; border-width: 1px; border-color: T.line; background: T.paper; clip: true;
+      if f.cmds != "": Path { x: 6px; y: 4px; width: parent.width - 12px; height: parent.height - 8px; viewbox-width: f.sw; viewbox-height: f.sh; commands: f.cmds; stroke: T.ink; stroke-width: 1.1px; stroke-line-cap: LineCap.round; }
+    }
+    if f.desc != "": Text { text: f.desc; font-size: 10.5px; color: T.muted; overflow: elide; }
+    HorizontalLayout {
+      height: 20px; spacing: 4px;
+      Text { text: f.foot; font-size: 11px; color: T.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+      if f.sel && !single: Text { text: "权重"; font-size: 11px; color: T.muted; vertical-alignment: center; }
+      if f.sel && !single: Inp { num: true; lo: 0; hi: 100; v: f.weight; width: 48px; height: 20px; px: 5px; fs: 11px; live: true; tip: "权重 0 表示仅缺字时兜底"; commit(v) => { U.act("fc-w." + f.file, v); } }
+      if !f.sel || single: Text { text: f.sel ? "已选中 ✓" : "点击选用"; font-size: 11px; color: T.muted; vertical-alignment: center; }
+    }
+  }
+}
+
+component FontCatalog inherits VerticalLayout {
+  in property <[FontCard]> fonts;
+  in property <bool> single;
+  in property <string> live-cmds;
+  in property <float> live-w: 1;
+  in property <float> live-h: 1;
+  in property <string> empty;
+  spacing: 11px;
+  Rectangle {
+    height: 280px;
+    if fonts.length == 0: Text { text: empty; font-size: 12.5px; color: T.muted; }
+    sc := Scroll {
+      ch: ceil(fonts.length / 2) * 130px;
+      for f[i] in fonts: FontTile {
+        f: f; single: single;
+        x: mod(i, 2) * (sc.width - 4px) / 2 + 2px; y: floor(i / 2) * 130px + 2px; width: (sc.width - 20px) / 2; height: 122px;
+      }
+    }
+  }
+  Rectangle {
+    background: T.panel; border-radius: 11px; border-width: 1px; border-color: T.line;
+    VerticalLayout {
+      padding: 10px; padding-left: 12px; padding-right: 12px; spacing: 8px;
+      HorizontalLayout {
+        Text { text: "实时混排笔迹试写"; font-size: 12px; font-weight: 600; color: T.text; vertical-alignment: center; horizontal-stretch: 1; }
+        Inp { width: 280px; v: "笔绘工坊 春风十里 2026"; ph: "输入试写语句..."; live: true; commit(v) => { U.act("fc-live", v); } }
+      }
+      Rectangle {
+        height: 56px; border-radius: 7px; border-width: 1px; border-color: T.line; background: T.paper; clip: true;
+        if live-cmds != "": Path { x: 8px; y: 6px; width: parent.width - 16px; height: parent.height - 12px; viewbox-width: live-w; viewbox-height: live-h; commands: live-cmds; stroke: T.ink; stroke-width: 1.2px; stroke-line-cap: LineCap.round; }
+      }
+    }
+  }
+}
+
+export component AppWindow inherits Window {
+  in property <string> win-title: "笔绘工坊";
+  title: win-title;
+  icon: @image-url("../assets/128x128.png");
+  preferred-width: 1440px; preferred-height: 880px; min-width: 980px; min-height: 620px;
+  background: T.bg; no-frame: true; resize-border-width: root.maximized ? 0px : 5px;
+  default-font-family: "Microsoft YaHei UI"; default-font-size: 13px;
+
+  // Slint 自带控件（「关于」里的标识）跟着深浅走
+  property <bool> dark: T.dark;
+  function sync-scheme() { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+  init => { sync-scheme(); }
+  changed dark => { sync-scheme(); }
+
+  // 顶栏
+  in property <string> doc-title: "未命名画布";
+  in property <string> doc-sub: "自由排版";
+  in property <bool> conn-online;
+  in property <string> conn-text: "未连接";
+  in property <[MenuDef]> menus;
+  in-out property <int> menu-open: -1;
+  in-out property <bool> left-open: true;
+  in-out property <bool> right-open: true;
+
+  // 导航轨与参数栏
+  in property <[RailItem]> rail;
+  in property <int> mode: 2;
+  in property <length> pill-y: 8px;
+  in property <string> side-title;
+  in property <string> side-desc;
+  in property <[FCard]> side;
+  in property <bool> pdf-btn;
+  in-out property <length> side-pos <=> side-sc.pos;
+
+  // 画布
+  in property <[Op]> ops;
+  in property <[Op]> over;
+  in property <float> angle;
+  in property <length> page-cx;
+  in property <length> page-cy;
+  in property <int> cursor;
+  in property <string> hud;
+  in property <length> hud-x;
+  in property <length> hud-y;
+  in property <length> caret-x;
+  in property <length> caret-y;
+  in property <length> caret-h;
+  in property <string> ext-name;
+  in property <bool> tb-undo;
+  in property <bool> tb-redo;
+  in property <bool> tb-paste;
+  in property <bool> tb-sel;
+  in property <bool> tb-locked;
+  in property <bool> tb-multi;
+  in property <bool> tb-group;
+  in property <bool> tb-box;
+  in property <bool> pick-on;
+  in property <string> pick-info;
+  in property <string> zoom: "100%";
+  in property <bool> vb-fit: true;
+  in property <bool> vb-rot90;
+  in property <bool> vb-rot180;
+  in property <bool> vb-rulers: true;
+  in property <bool> vb-grid;
+  in property <int> page: 1;
+  in property <int> pages: 1;
+  in property <bool> sim-on;
+  in property <bool> sim-playing;
+  in property <float> sim-progress;
+  in property <int> sim-speed: 1;
+  in property <bool> sim-travel: true;
+  callback stage-pointer(kind: int, button: int, x: length, y: length, shift: bool, alt: bool);
+  callback stage-wheel(x: length, y: length, dx: length, dy: length, ctrl: bool, shift: bool);
+  callback stage-double(x: length, y: length);
+  callback stage-resized(w: length, h: length);
+  callback ime-text(string);
+  callback ime-key(key: string, ctrl: bool, shift: bool) -> bool;
+  callback ime-focus(bool);
+  // 返回是否已处理
+  // 弹窗打开时的按键先问弹窗要不要
+  callback dlg-key(key: string, ctrl: bool, shift: bool) -> bool;
+  callback hotkey(key: string, ctrl: bool, shift: bool, alt: bool) -> bool;
+  callback hotkey-up(key: string);
+
+  // 状态栏
+  in property <string> st-sel;
+  in property <string> st-coords: "X — Y —";
+  in property <string> st-info: "就绪";
+  in property <string> st-fw;
+  in property <string> st-hints;
+
+  // 右键菜单
+  in property <[MenuItemDef]> ctx;
+  in-out property <bool> ctx-open;
+  in property <length> ctx-x;
+  in property <length> ctx-y;
+  // 表格里就地改字的文字框
+  in property <[CvEdit]> cell-edits;
+
+  // 弹窗
+  in property <bool> dlg-open;
+  in-out property <length> dlg-pos <=> dlg-sc.pos;
+  in property <image> dlg-img;
+  // 弹窗背后虚化过的画面
+  in property <image> dlg-back;
+  in property <int> dlg-kind;
+  in property <string> dlg-title;
+  in property <bool> dlg-wide;
+  in property <bool> dlg-small;
+  in property <bool> dlg-protected;
+  in property <[FCard]> dlg-cards;
+  in property <FRow> dlg-foot;
+  in property <[FontCard]> fonts;
+  in property <bool> font-single;
+  in property <string> font-empty;
+  in property <string> live-cmds;
+  in property <float> live-w: 1;
+  in property <float> live-h: 1;
+
+  // 轻提示
+  in property <string> toast;
+  in property <bool> toast-on;
+
+  // 换主题时盖一层旧画面，新画面从点击处圆形扩开
+  in property <image> shot;
+  in property <bool> wiping;
+  in property <length> wipe-x;
+  in property <length> wipe-y;
+
+  public function focus-root() { keys.focus(); }
+  public function focus-ime() { stage.focus-ime(); }
+  public pure function stage-x() -> length { stage.absolute-position.x }
+  public pure function stage-y() -> length { stage.absolute-position.y }
+  function menu(i: int) { menu-open = menu-open == i ? -1 : i; ctx-open = false; }
+
+  forward-focus: keys;
+  keys := FocusScope {
+    key-pressed(e) => {
+      if (e.text == Key.Escape && dlg-open) { if (!dlg-key(e.text, false, false) && !dlg-protected) { U.act("dlg-close", ""); } return accept; }
+      if (e.text == Key.Escape && (menu-open >= 0 || ctx-open)) { menu-open = -1; ctx-open = false; return accept; }
+      if (dlg-open) { return dlg-key(e.text, e.modifiers.control, e.modifiers.shift) ? accept : reject; }
+      hotkey(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt) ? accept : reject
+    }
+    key-released(e) => { hotkey-up(e.text); accept }
+
+    VerticalLayout {
+      // 弹窗完全盖住以后底下整个不显示（看到的是虚化的截图）：不然在弹窗里按 Tab，光标会跑进看不见的侧栏，打的字改了那里的参数
+      visible: !(dlg-open && dlg.k > 0.99 && dlg-back.width > 0);
+      // ================= 顶栏 =================
+      Rectangle {
+        height: 46px; background: T.panel;
+        Rectangle { y: parent.height - 1px; height: 1px; background: T.line; }
+        Grip { pointer-event(e) => { if (e.kind == PointerEventKind.down) { menu-open = -1; ctx-open = false; U.blur(); } } }
+        left-bar := HorizontalLayout {
+          x: 12px; width: self.preferred-width; height: 45px; spacing: 8px;
+          HorizontalLayout {
+            spacing: 8px; padding-right: 6px;
+            VerticalLayout {
+              alignment: center;
+              Rectangle {
+                width: 28px; height: 28px; border-radius: 8px;
+                background: @linear-gradient(135deg, T.accent, T.accent.mix(black, 72%));
+                drop-shadow-blur: 10px; drop-shadow-offset-y: 3px; drop-shadow-color: T.accent.with-alpha(32%);
+                transform-rotation: bta.has-hover ? -8deg : 0deg; transform-scale: bta.has-hover ? 1.06 : 1;
+                animate transform-rotation, transform-scale { duration: 280ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+                Ico { s: 16px; source: @image-url("icons/brandPen.svg"); c: white; }
+                bta := Grip { }
+              }
+            }
+            Text { text: "笔绘工坊"; font-size: 14px; font-weight: 700; letter-spacing: 0.3px; color: T.text; vertical-alignment: center; }
+            VerticalLayout { alignment: center; Rectangle { height: 16px; border-radius: 8px; background: T.accent-soft; HorizontalLayout { padding-left: 6px; padding-right: 6px; Text { text: "Rust Studio"; font-size: 10.5px; font-weight: 600; letter-spacing: 0.2px; color: T.accent-text; vertical-alignment: center; } } } }
+          }
+          bar := HorizontalLayout {
+            padding-left: 4px; spacing: 2px;
+            for m[i] in menus: VerticalLayout {
+              alignment: center;
+              Rectangle {
+                width: 45px; height: 26px; border-radius: 6px; background: mta.has-hover || menu-open == i ? T.field-hover : transparent;
+                animate background { duration: T.still ? 0ms : 160ms; easing: ease; }
+                Text { text: m.title; font-size: 12.5px; color: T.text; }
+                mta := TouchArea {
+                  mouse-cursor: pointer;
+                  pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); menu(i); } }
+                  changed has-hover => { if (self.has-hover && menu-open >= 0) { menu-open = i; } }
+                }
+              }
+            }
+          }
+        }
+        pill := Rectangle {
+          property <length> from: left-bar.x + left-bar.width + 10px;
+          property <length> to: right-bar.x - 10px;
+          property <bool> tight: self.to - self.from < 300px;
+          width: min(dl.preferred-width, max(0px, self.to - self.from)); visible: self.width > 90px; clip: true;
+          x: Math.clamp((parent.width - self.width) / 2, self.from, max(self.from, self.to - self.width));
+          height: 28px; border-radius: 14px; background: T.field; border-width: 1px; border-color: dta.has-hover ? T.line-strong : T.line;
+          dta := Grip { }
+          dl := HorizontalLayout {
+            padding-left: 15px; padding-right: 15px; spacing: 7px;
+            VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: T.accent; opacity: 0.85; } }
+            Text { text: doc-title; font-size: 12px; font-weight: 600; color: T.text; max-width: 220px; overflow: elide; vertical-alignment: center; }
+            if !pill.tight: Text { text: "/"; font-size: 12px; color: T.muted-soft; vertical-alignment: center; }
+            if !pill.tight: Text { text: doc-sub; font-size: 11.5px; color: T.muted; vertical-alignment: center; }
+          }
+        }
+        right-bar := HorizontalLayout {
+          x: parent.width - self.width - 144px; width: self.preferred-width; height: 45px; spacing: 8px;
+          if conn-online: VerticalLayout {
+            alignment: center;
+            Rectangle {
+              height: 25px; border-radius: 12.5px; background: #10b9811f; border-width: 1px; border-color: #10b98157;
+              HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 6px;
+                VerticalLayout {
+                  alignment: center;
+                  Rectangle {
+                    width: 7px; height: 7px; border-radius: 3.5px; background: T.ok;
+                    // 不做呼吸动画：连着机器时整窗会一直重画，闲着也占满一个核
+                    drop-shadow-spread: 3px; drop-shadow-color: T.ok.with-alpha(0.22);
+                  }
+                }
+                Text { text: conn-text; font-size: 11.5px; font-weight: 600; color: T.ok; vertical-alignment: center; }
+              }
+            }
+          }
+          VerticalLayout { alignment: center; TopBtn { i: @image-url("icons/tray.svg"); tip: "隐藏窗口至系统托盘"; clicked => { U.act("menu-hide-tray", ""); } } }
+          VerticalLayout { alignment: center; TopBtn { boxed: true; i: T.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg"); tip: "切换浅色 / 深色主题"; clicked => { U.act("theme", (self.absolute-position.x + 16px) / 1px + "," + (self.absolute-position.y + 15px) / 1px); } } }
+          VerticalLayout {
+            alignment: center;
+            Rectangle {
+              height: 32px; border-radius: 8px; background: T.field; border-width: 1px; border-color: T.line;
+              HorizontalLayout {
+                padding: 3px; spacing: 2px;
+                TopBtn { on: left-open; i: @image-url("icons/panelLeft.svg"); tip: "展开/收起左侧参数栏 (快捷键 [ )"; clicked => { U.act("panel", "left"); } }
+                TopBtn { on: right-open; i: @image-url("icons/panelRight.svg"); tip: "展开/收起右侧设备栏 (快捷键 ] )"; clicked => { U.act("panel", "right"); } }
+              }
+            }
+          }
+        }
+      }
+
+      // ================= 工作区 =================
+      HorizontalLayout {
+        vertical-stretch: 1;
+        // 导航轨
+        Rectangle {
+          width: 68px; background: T.rail;
+          TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+          rail-sc := Flickable {
+            interactive: false; content-height: max(self.height, 690px);
+            Rectangle {
+              x: 6px; y: pill-y; width: 56px; height: 46px; border-radius: 11px; background: T.panel; border-width: 1px; border-color: T.accent-border;
+              drop-shadow-blur: 12px; drop-shadow-offset-y: 4px; drop-shadow-color: T.accent.with-alpha(16%);
+              animate y { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+              Rectangle { x: -5px; y: 12px; width: 3.5px; height: parent.height - 24px; border-top-right-radius: 4px; border-bottom-right-radius: 4px; background: T.accent; }
+            }
+            for g in [{ t: "排版", y: 9px }, { t: "图像", y: 229px }, { t: "矢量", y: 547px }]: Text { x: 0; width: 68px; y: g.y; text: g.t; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; color: T.muted-soft; horizontal-alignment: center; }
+            for r in rail: RailBtn { x: 6px; y: r.y; r: r; on: r.id == mode; clicked => { U.act("mode", r.id); } }
+          }
+          Rectangle { x: parent.width - 1px; width: 1px; background: T.line; }
+        }
+        // 参数栏
+        Rectangle {
+          width: left-open ? 299px : 0px; opacity: left-open ? 1 : 0; background: T.panel; clip: true;
+          animate width { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+          animate opacity { duration: 160ms; easing: ease; }
+          VerticalLayout {
+            x: 0; width: 298px; height: parent.height;
+            Rectangle {
+              height: 53px; vertical-stretch: 0;
+              TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+              Rectangle { y: parent.height - 1px; height: 1px; background: T.line; }
+              HorizontalLayout {
+                padding-left: 13px; padding-right: 13px; spacing: 6px;
+                VerticalLayout {
+                  alignment: center; spacing: 1px; horizontal-stretch: 1;
+                  Text { text: side-title; font-size: 13.5px; font-weight: 700; color: T.text; overflow: elide; }
+                  Text { text: side-desc; font-size: 11px; color: T.muted; overflow: elide; }
+                }
+                if pdf-btn: VerticalLayout { alignment: center; Btn { t: "PDF 选页"; sz: 1; clicked => { U.act("pdf-page", ""); } } }
+                VerticalLayout {
+                  alignment: center;
+                  Btn {
+                    property <angle> a;
+                    t: "刷新"; sz: 1; st: 2; ico: @image-url("icons/refresh.svg"); ico-s: 13px; tip: "重新随机整页手写字形，并刷新刀路预览"; spin: a;
+                    animate a { duration: 480ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    clicked => { self.a += 360deg; U.act("refresh", ""); }
+                  }
+                }
+              }
+            }
+            side-sc := Scroll {
+              vertical-stretch: 1; ch: side-body.preferred-height;
+              TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+              side-body := VerticalLayout {
+                x: 0; y: 0; width: side-sc.width - side-sc.sbw; height: self.preferred-height; padding: 11px; spacing: 10px; alignment: start;
+                for d in side: CardView { d: d; }
+              }
+            }
+          }
+          Rectangle { x: parent.width - 1px; width: 1px; background: T.line; }
+        }
+        // 画布
+        wrap := Rectangle {
+          horizontal-stretch: 1; min-width: 100px; clip: true;
+          // 画布窄了，工具条先收成只有图标，再窄就连间距一起收
+          property <bool> bar-tiny: self.width < 480px;
+          property <bool> top-narrow: self.width < 755px;
+          property <bool> bot-narrow: self.width < (pages > 1 ? 890px : 740px);
+          property <length> top-box: bar-tiny ? 22px : 28px;
+          property <length> bot-box: self.top-box;
+          stage := StageView {
+            ops: ops; over: over; angle: angle; cx: page-cx; cy: page-cy; cursor: cursor;
+            hud: hud; hud-x: hud-x; hud-y: hud-y; caret-x: caret-x; caret-y: caret-y; caret-h: caret-h; ime-on: mode == 1;
+            pointer(k, b, x, y, s, a) => { if (k == 1) { menu-open = -1; ctx-open = false; } stage-pointer(k, b, x, y, s, a); }
+            wheel(x, y, dx, dy, c, s) => { stage-wheel(x, y, dx, dy, c, s); }
+            double(x, y) => { stage-double(x, y); }
+            resized(w, h) => { stage-resized(w, h); }
+            ime-text(t) => { ime-text(t); }
+            ime-key(k, c, s) => { ime-key(k, c, s) }
+            ime-focus(f) => { ime-focus(f); }
+          }
+          for e in cell-edits: CellBox { e: e; }
+          // 外部 G-code 提示条
+          Rectangle {
+            x: parent.width - self.width - 14px; y: ext-name != "" ? 12px : 2px; height: 35px; width: el.preferred-width; opacity: ext-name != "" ? 1 : 0; visible: self.opacity > 0.01;
+            animate y, opacity { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            Glass { r: 17.5px; b: 16px; line: T.accent-border; }
+            el := HorizontalLayout {
+              padding: 6px; padding-left: 11px; padding-right: 11px; spacing: 8px;
+              VerticalLayout { alignment: center; Rectangle { height: 18px; border-radius: 9px; background: T.accent-soft; HorizontalLayout { padding-left: 7px; padding-right: 7px; Text { text: "外部刀路预览"; font-size: 10.5px; font-weight: 700; color: T.accent-text; vertical-alignment: center; } } } }
+              Text { text: ext-name; font-size: 12px; color: T.text; vertical-alignment: center; }
+              Btn { t: "返回画布排版"; sz: 2; st: 1; clicked => { U.act("ext-clear", ""); } }
+            }
+          }
+          // 顶部编辑条
+          Rectangle {
+            // 书写中画布只显示刀路：编辑条收起来，免得改到看不见的元素
+            property <bool> on: mode == 2 && ext-name == "" && !pick-on && !D.streaming;
+            x: (parent.width - self.width) / 2; y: self.on ? 32px : 20px; height: 38px; width: tl.preferred-width; opacity: self.on ? 1 : 0; visible: self.opacity > 0.01;
+            animate y { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            Glass { }
+            TouchArea { mouse-cursor: default; }
+            tl := HorizontalLayout {
+              padding: 5px; padding-left: wrap.bar-tiny ? 4px : 8px; padding-right: self.padding-left; spacing: wrap.bar-tiny ? 1px : 3px;
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/undo.svg"); t: wrap.top-narrow ? "" : "撤销"; box: wrap.top-box; off: !tb-undo; tip: "撤销 (Ctrl+Z)"; clicked => { U.act("undo", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/redo.svg"); t: wrap.top-narrow ? "" : "重做"; box: wrap.top-box; off: !tb-redo; tip: "重做 (Ctrl+Y)"; clicked => { U.act("redo", ""); } } }
+              VerticalLayout { alignment: center; VSep { } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/edit.svg"); t: wrap.top-narrow ? "" : "编辑"; box: wrap.top-box; off: !tb-sel || tb-locked || tb-multi; tip: "编辑选中元素内容 (双击元素)"; clicked => { U.act("el-edit", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/cut.svg"); t: wrap.top-narrow ? "" : "剪切"; box: wrap.top-box; off: !tb-sel || tb-locked; tip: "剪切选中元素 (Ctrl+X)"; clicked => { U.act("el-cut", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/copy.svg"); t: wrap.top-narrow ? "" : "复制"; box: wrap.top-box; off: !tb-sel; tip: "复制选中元素 (Ctrl+C)"; clicked => { U.act("el-copy", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/paste.svg"); t: wrap.top-narrow ? "" : "粘贴"; box: wrap.top-box; off: !tb-paste; tip: "粘贴元素 (Ctrl+V)"; clicked => { U.act("el-paste", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/duplicate.svg"); t: wrap.top-narrow ? "" : "副本"; box: wrap.top-box; off: !tb-sel; tip: "快速克隆副本 (Ctrl+D)"; clicked => { U.act("el-dup", ""); } } }
+              VerticalLayout { alignment: center; VSep { } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/select.svg"); box: wrap.top-box; on: tb-box; tip: "打开后在空白处拖动就是框选多个元素（不打开时按住 Shift 拖动也行）"; clicked => { U.act("el-box", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: tb-group ? @image-url("icons/ungroup.svg") : @image-url("icons/group.svg"); box: wrap.top-box; off: !tb-multi; tip: tb-group ? "取消分组 (Ctrl+Shift+G)" : "把选中的元素成组 (Ctrl+G)"; clicked => { U.act(tb-group ? "el-ungroup" : "el-group", ""); } } }
+              VerticalLayout { alignment: center; VSep { } }
+              VerticalLayout { alignment: center; Tool { box: wrap.top-box; i: @image-url("icons/bringFront.svg"); off: !tb-sel; tip: "置于顶层"; clicked => { U.act("el-front", ""); } } }
+              VerticalLayout { alignment: center; Tool { box: wrap.top-box; i: @image-url("icons/sendBack.svg"); off: !tb-sel; tip: "置于底层"; clicked => { U.act("el-back", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: tb-locked ? @image-url("icons/unlock.svg") : @image-url("icons/lock.svg"); t: wrap.top-narrow ? "" : tb-locked ? "解锁" : "锁定"; box: wrap.top-box; on: tb-locked; off: !tb-sel; tip: "锁定 / 解锁元素位置"; clicked => { U.act("el-lock", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/trash.svg"); t: wrap.top-narrow ? "" : "删除"; box: wrap.top-box; danger: true; off: !tb-sel || tb-locked; tip: "删除选中元素 (Delete)"; clicked => { U.act("el-del", ""); } } }
+            }
+          }
+          // 选区书写条
+          Rectangle {
+            x: (parent.width - self.width) / 2; y: pick-on ? 32px : 20px; height: 38px; width: min(pl.preferred-width, parent.width - 16px); opacity: pick-on ? 1 : 0; visible: self.opacity > 0.01;
+            animate y { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            Glass { line: T.accent-border; }
+            TouchArea { mouse-cursor: default; }
+            pl := HorizontalLayout {
+              padding: 5px; padding-left: 12px; padding-right: 8px; spacing: 8px;
+              Text { text: "选区书写"; font-size: 12px; font-weight: 700; color: T.accent-text; vertical-alignment: center; }
+              if !wrap.top-narrow || pick-info != "": Text { text: pick-info != "" ? pick-info : mode == 2 ? "拖框选要写的内容，可框多块；点元素选整个，点框去掉" : "拖框选要写的内容，可框多块；点一下框就去掉"; font-size: 12px; color: T.muted; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+              VerticalLayout { alignment: center; Btn { t: "只写选中"; sz: 2; st: 1; off: pick-info == ""; clicked => { U.act("pick-write", ""); } } }
+              VerticalLayout { alignment: center; Btn { t: "清除选区"; sz: 2; off: pick-info == ""; clicked => { U.act("pick-clear", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/close.svg"); box: 26px; tip: "退出选区书写 (Esc)，恢复写整页"; clicked => { U.act("pick-toggle", ""); } } }
+            }
+          }
+          // 走刀模拟条
+          Rectangle {
+            x: (parent.width - self.width) / 2; y: parent.height - 62px - self.height + self.sink; height: 40px; width: sl.preferred-width; opacity: sim-on ? 1 : 0; visible: self.opacity > 0.01;
+            // 动画只管显示、收起时的 14px，不直接加在 y 上：y 跟着窗口高度变，否则改窗口大小时会一直滑、一直重画
+            property <length> sink: sim-on ? 0px : 14px;
+            animate sink { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            Glass { r: 13px; big: true; b: 20px; line: T.accent-border; }
+            TouchArea { mouse-cursor: default; }
+            sl := HorizontalLayout {
+              padding: 7px; padding-left: 11px; padding-right: 11px; spacing: 8px;
+              Tool { pill: true; s: 13px; i: sim-playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); t: wrap.bar-tiny ? "" : sim-playing ? "暂停" : sim-progress >= 0.999 ? "重播" : "播放"; tip: "播放 / 暂停走刀动画 (空格)"; clicked => { U.act("sim-play", ""); } }
+              VerticalLayout { alignment: center; Range { width: wrap.bar-tiny ? 60px : 170px; lo: 0; hi: 1000; v: sim-progress * 1000; input(v) => { U.act("sim-seek", v); } } }
+              if !wrap.bar-tiny: Text { width: 42px; text: Math.round(sim-progress * 100) + "%"; font-family: T.mono; font-size: 11.5px; font-weight: 600; color: T.accent-text; horizontal-alignment: right; vertical-alignment: center; }
+              SegMini { opts: ["1x", "4x", "16x", "48x"]; index: sim-speed; pick(i) => { U.act("sim-speed", i); } }
+              if !wrap.bar-tiny: VerticalLayout { alignment: center; Chk { t: "空移轨迹"; on: sim-travel; fs: 11.5px; fg: T.muted; tip: "显示抬笔空移 G0 虚线轨迹"; toggled(b) => { U.act("sim-travel", b ? "1" : "0"); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/close.svg"); box: 26px; tip: "退出走刀模拟"; clicked => { U.act("sim-close", ""); } } }
+            }
+          }
+          // 底部视图条
+          Rectangle {
+            x: (parent.width - self.width) / 2; y: parent.height - 14px - self.height; height: 38px; width: bl.preferred-width;
+            Glass { }
+            TouchArea { mouse-cursor: default; }
+            bl := HorizontalLayout {
+              padding: 5px; padding-left: wrap.bar-tiny ? 4px : 8px; padding-right: self.padding-left; spacing: wrap.bar-tiny ? 1px : 3px;
+              Tool { box: wrap.bot-box; i: @image-url("icons/zoomOut.svg"); tip: "缩小视图"; clicked => { U.act("zoom", "-1"); } }
+              VerticalLayout {
+                alignment: center;
+                Rectangle {
+                  width: 52px; height: 24px; border-radius: 6px; background: zt.has-hover ? T.field-hover : transparent;
+                  zt := Tap { tip: "点击重置为 100% 比例"; clicked => { U.act("zoom", "0"); } }
+                  Text { text: zoom; font-size: 12px; font-weight: 600; color: zt.has-hover ? T.accent-text : T.text; }
+                }
+              }
+              Tool { box: wrap.bot-box; i: @image-url("icons/zoomIn.svg"); tip: "放大视图"; clicked => { U.act("zoom", "1"); } }
+              VerticalLayout { alignment: center; VSep { } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/fit.svg"); t: wrap.bot-narrow ? "" : "适应页面"; box: wrap.bot-box; on: vb-fit; tip: "窗口缩放时自动居中适应纸张"; clicked => { U.act("fit", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/refresh.svg"); t: wrap.bot-narrow ? "" : "旋转90°"; box: wrap.bot-box; on: vb-rot90; tip: "顺时针旋转 90°（旋转的是实际书写内容，不只是视图）"; clicked => { U.act("rotate", "90"); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/flip.svg"); t: wrap.bot-narrow ? "" : "旋转180°"; box: wrap.bot-box; on: vb-rot180; tip: "旋转 180°（旋转的是实际书写内容，不只是视图）"; clicked => { U.act("rotate", "180"); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/ruler.svg"); t: wrap.bot-narrow ? "" : "标尺"; box: wrap.bot-box; on: vb-rulers; tip: "显示 / 隐藏毫米标尺"; clicked => { U.act("rulers", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/grid.svg"); t: wrap.bot-narrow ? "" : "网格"; box: wrap.bot-box; on: vb-grid; tip: "显示 / 隐藏 10mm 网格"; clicked => { U.act("grid", ""); } } }
+              VerticalLayout { alignment: center; VSep { } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/routePlay.svg"); t: wrap.bot-narrow ? "" : "走刀模拟"; box: wrap.bot-box; ac: true; on: sim-on; tip: "开启虚拟笔尖走刀动画预览 (快捷键 P)"; clicked => { U.act("sim-toggle", ""); } } }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/pickWrite.svg"); t: wrap.bot-narrow ? "" : "选区书写"; box: wrap.bot-box; ac: true; on: pick-on; tip: "只写页面上框住的几块，位置不变"; clicked => { U.act("pick-toggle", ""); } } }
+              if pages > 1: VerticalLayout { alignment: center; VSep { } }
+              if pages > 1: Tool { box: wrap.bot-box; i: @image-url("icons/chevronLeft.svg"); tip: "上一页"; clicked => { U.act("page", "-1"); } }
+              if pages > 1: VerticalLayout { alignment: center; Inp { mid: true; num: true; lo: 1; hi: pages; v: page; width: 44px; height: 24px; px: 4px; r: 6px; fs: 11.5px; fw: 600; fam: T.mono; tip: "输入页码回车跳转"; commit(v) => { U.act("page-jump", v); } } }
+              if pages > 1: Text { text: " / " + pages + " "; font-size: 12px; font-weight: 600; color: T.text; vertical-alignment: center; }
+              if pages > 1: Tool { box: wrap.bot-box; i: @image-url("icons/chevronRight.svg"); tip: "下一页"; clicked => { U.act("page", "1"); } }
+            }
+          }
+        }
+        // 设备栏
+        Rectangle {
+          width: right-open ? 310px : 0px; opacity: right-open ? 1 : 0; background: T.panel; clip: true;
+          animate width { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+          animate opacity { duration: 160ms; easing: ease; }
+          DevicePanel { x: 1px; width: 310px; height: parent.height; }
+          Rectangle { x: 0; width: 1px; background: T.line; }
+        }
+      }
+
+      // ================= 状态栏 =================
+      Rectangle {
+        height: 26px; background: T.panel;
+        Rectangle { y: 0; height: 1px; background: T.line; }
+        HorizontalLayout {
+          padding-left: 12px; padding-right: 12px; padding-top: 1px; spacing: 10px;
+          if st-sel != "": VerticalLayout { alignment: center; Rectangle { height: 17px; border-radius: 8.5px; background: T.accent-soft; HorizontalLayout { padding-left: 8px; padding-right: 8px; Text { text: st-sel; font-size: 11px; font-weight: 600; color: T.accent-text; vertical-alignment: center; } } } }
+          Text { text: st-coords; font-family: T.mono; font-size: 11px; color: T.muted; min-width: 138px; vertical-alignment: center; }
+          VerticalLayout { alignment: center; Rectangle { width: 1px; height: 12px; background: T.line; } }
+          Text { text: st-info; font-size: 11.5px; color: T.muted; vertical-alignment: center; }
+          Rectangle { horizontal-stretch: 1; }
+          if st-fw != "": Text { text: st-fw; font-size: 11.5px; color: T.muted; vertical-alignment: center; }
+          if st-fw != "": VerticalLayout { alignment: center; Rectangle { width: 1px; height: 12px; background: T.line; } }
+          Text { text: st-hints; font-size: 11.5px; color: T.muted; vertical-alignment: center; overflow: elide; min-width: 0; }
+        }
+      }
+    }
+
+    // ================= 顶栏下拉菜单 =================
+    if menu-open >= 0: TouchArea { y: 46px; height: parent.height - 46px; mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { menu-open = -1; } } }
+    if menu-open >= 0 && menu-open < menus.length: MenuPanel {
+      x: bar.x + 16px + menu-open * 47px; y: 42px; d: menus[menu-open]; appearance: menu-open == 3; max-h: root.height - 42px - 8px;
+      picked(id) => { menu-open = -1; U.act(id, ""); }
+      init => { self.k = 1; }
+      property <float> k;
+      opacity: k;
+      animate k { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    }
+
+    // ================= 右键菜单 =================
+    if ctx-open: TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { ctx-open = false; } } }
+    if ctx-open: Rectangle {
+      x: ctx-x; y: max(8px, min(ctx-y, root.height - self.height - 8px)); width: 224px; height: min(cl.preferred-height, root.height - 16px);
+      init => { self.k = 1; }
+      property <float> k;
+      opacity: k;
+      animate k { duration: 150ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      Glass { r: 11px; big: true; b: 20px; }
+      TouchArea { mouse-cursor: default; }
+      Flickable {
+        interactive: false;
+        content-height: cl.preferred-height;
+        cl := VerticalLayout { padding: 6px; for m in ctx: MenuRow { ctx: true; m: m; clicked => { ctx-open = false; U.act(m.id, ""); } clicked2 => { ctx-open = false; U.act(m.id2, ""); } } }
+      }
+    }
+
+    // ================= 弹窗 =================
+    dlg := Rectangle {
+      property <float> k: dlg-open ? 1 : 0;
+      animate k { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      visible: k > 0.01;
+      opacity: k;
+      Image { width: 100%; height: 100%; source: dlg-back; }
+      Rectangle { background: #0a0e1870; }
+      TouchArea { enabled: dlg-open; mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } clicked => { if (!dlg-protected) { U.act("dlg-close", ""); } } }
+      Rectangle {
+        width: min(dlg-small ? 440px : dlg-wide ? 960px : 840px, root.width * (dlg-wide ? 0.95 : 0.93));
+        height: min(53px + 53px + dlg-body.preferred-height, root.height * 0.88);
+        y: (parent.height - self.height) / 2 + (1 - dlg.k) * 14px;
+        transform-scale: 0.96 + 0.04 * dlg.k;
+        background: T.panel; border-radius: 16px; border-width: 1px; border-color: T.line;
+        drop-shadow-blur: 56px; drop-shadow-offset-y: 24px; drop-shadow-color: T.shadow-lg;
+        TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+        VerticalLayout {
+          Rectangle {
+            height: 53px; vertical-stretch: 0;
+            Rectangle { x: 1px; y: parent.height - 1px; width: parent.width - 2px; height: 1px; background: T.line; }
+            HorizontalLayout {
+              padding-left: 17px; padding-right: 13px;
+              Text { text: dlg-title; font-size: 14px; font-weight: 700; color: T.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+              VerticalLayout { alignment: center; Tool { i: @image-url("icons/close.svg"); s: 16px; tip: "关闭 (Esc)"; clicked => { U.act("dlg-close", ""); } } }
+            }
+          }
+          dlg-sc := Scroll {
+            vertical-stretch: 1; ch: dlg-body.preferred-height; bar-inset: 2px;
+            dlg-body := VerticalLayout {
+              x: 0; y: 0; width: dlg-sc.width - dlg-sc.sbw; height: self.preferred-height; padding: 14px; padding-left: 17px; padding-right: 17px; spacing: 11px; alignment: start;
+              for d in dlg-cards: CardView { d: d; wide: true; }
+              if dlg-kind == 1: FontCatalog { fonts: fonts; single: font-single; empty: font-empty; live-cmds: live-cmds; live-w: live-w; live-h: live-h; }
+              if dlg-kind == 3: Rectangle {
+                height: 386px; background: T.stage; border-radius: 10px; border-width: 1px; border-color: T.line;
+                Image { width: parent.width - 24px; height: parent.height - 26px; source: dlg-img; image-fit: contain; }
+              }
+              if dlg-kind == 2: HorizontalLayout { alignment: center; AboutSlint { } }
+            }
+          }
+          Rectangle {
+            height: 53px; vertical-stretch: 0;
+            Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-bottom-left-radius: 15px; border-bottom-right-radius: 15px; background: T.panel-subtle; }
+            Rectangle { x: 1px; y: 0; width: parent.width - 2px; height: 1px; background: T.line; }
+            HorizontalLayout { padding: 11px; padding-left: 17px; padding-right: 17px; alignment: end; RowView { r: dlg-foot; } }
+          }
+        }
+      }
+    }
+
+    // ================= 窗口按钮 =================
+    // 放在弹窗之上：弹窗开着时也能拖动、最小化和关闭
+    if dlg-open: Grip { y: 0; height: 34px; }
+    HorizontalLayout {
+      x: parent.width - self.width; y: 0; width: 138px; height: 45px;
+      WinBtn { i: @image-url("icons/winMin.svg"); tip: "最小化"; clicked => { U.act("win", "min"); } }
+      WinBtn { i: root.maximized ? @image-url("icons/winRestore.svg") : @image-url("icons/winMax.svg"); tip: root.maximized ? "还原" : "最大化"; clicked => { U.act("win", "max"); } }
+      WinBtn { i: @image-url("icons/close.svg"); close: true; tip: "关闭"; clicked => { U.act("win", "close"); } }
+    }
+
+    // ================= 轻提示与悬停说明 =================
+    Rectangle {
+      // 长提示（导出路径、报错原因）换行显示，最多三行，不再被截成「…」
+      y: toast-on ? 56px : 42px; height: max(35px, tt.height + 16px); width: min(tt.preferred-width + 34px, root.width - 80px); border-radius: 17.5px; background: #141821eb; border-width: 1px; border-color: #ffffff1f;
+      drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: T.shadow-md;
+      opacity: toast-on ? 1 : 0; visible: self.opacity > 0.01;
+      animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      animate opacity { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      tt := Text {
+        x: 17px; width: parent.width - 34px; height: min(self.preferred-height, 54px);
+        text: toast; color: white; font-size: 12.5px; font-weight: 500; wrap: word-wrap; overflow: elide; horizontal-alignment: center; vertical-alignment: center;
+      }
+    }
+    tip-box := Rectangle {
+      property <string> show;
+      property <string> want: U.tip;
+      changed want => { show = ""; }
+      visible: show != "";
+      x: Math.clamp(U.tip-x, 4px, root.width - self.width - 4px);
+      y: U.tip-y + self.height + 4px > root.height ? U.tip-y - self.height - 40px : U.tip-y;
+      width: tl2.preferred-width; height: 22px; background: T.dark ? #2b2b2b : #ffffff; border-width: 1px; border-color: T.dark ? #5a5a5a : #767676;
+      drop-shadow-blur: 4px; drop-shadow-offset-x: 2px; drop-shadow-offset-y: 2px; drop-shadow-color: #0000002e;
+      tl2 := HorizontalLayout { padding-left: 6px; padding-right: 6px; Text { text: tip-box.show; font-size: 12px; color: T.dark ? #f0f0f0 : #575757; vertical-alignment: center; } }
+      Timer { interval: 600ms; running: U.tip != "" && tip-box.show != U.tip; triggered => { tip-box.show = U.tip; } }
+    }
+
+    // 主题切换的圆形扩散：新画面装在圆窗里盖在上面，圆从点击处越扩越大
+    if wiping: Rectangle {
+      property <float> k;
+      init => { self.k = 1; }
+      animate k { duration: 420ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      property <length> dx: max(wipe-x, root.width - wipe-x);
+      property <length> dy: max(wipe-y, root.height - wipe-y);
+      property <length> rad: self.k * sqrt((self.dx / 1px) * (self.dx / 1px) + (self.dy / 1px) * (self.dy / 1px)) * 1px;
+      x: wipe-x - self.rad; y: wipe-y - self.rad; width: self.rad * 2; height: self.rad * 2; border-radius: self.rad; clip: true;
+      Image { x: -parent.x; y: -parent.y; width: root.width; height: root.height; source: shot; }
+    }
+  }
+}
+
+export component Tray inherits SystemTrayIcon {
+  icon: @image-url("../assets/32x32.png");
+  tooltip: "笔绘工坊";
+  callback show();
+  callback quit();
+  clicked => { show(); }
+  Menu {
+    MenuItem { title: "显示主窗口"; activated => { root.show(); } }
+    MenuItem { title: "退出笔绘工坊"; activated => { root.quit(); } }
+  }
+}

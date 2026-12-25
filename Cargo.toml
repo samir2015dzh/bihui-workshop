@@ -16,5 +16,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+# release 只带行号信息：进 pdb、不增大 exe，崩溃日志里的调用栈能看出是哪一行
+[profile.release]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2

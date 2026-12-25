@@ -285,7 +285,9 @@ impl FontLibrary {
         };
         if logical.is_none() {
             if let Some(f) = self.find_physical(name) {
-                return Some(ResolvedFont { slots: vec![f] });
+                // 这个字体里没有的字（英文字体写中文）换成宋体、微软雅黑，不写方框
+                let more = ["SimSun", "Microsoft YaHei", "Arial", "Symbol"].iter().filter_map(|n| self.find_physical(n));
+                return Some(ResolvedFont { slots: std::iter::once(f).chain(more).collect() });
             }
         }
         // 逻辑字体 / 找不到 → Dialog
@@ -792,7 +794,7 @@ impl ResolvedFont {
         *run.positions.last().unwrap_or(&0.0) as f64
     }
 
-    /// `gv.getOutline(x, y)`：所有字形轮廓拼成一条 GeneralPath。
+    /// 所有字形轮廓拼成一条 GeneralPath。
     pub fn outline(&self, run: &GlyphRun, size: f32, x: f32, y: f32) -> Vec<Seg> {
         let mut out = Vec::new();
         for (i, &(s, g)) in run.glyphs.iter().enumerate() {

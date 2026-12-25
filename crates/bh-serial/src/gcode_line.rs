@@ -1,7 +1,7 @@
 //! 发送队列中的单行 G-code 数据结构。
 //!
-//! 构造时先用 `d.d.b(String)` 找注释内容，**注释内容非空**才用 `d.d.a(String)`
-//! （正则 `\([^\(]*\)|\s*;.*|%$` 全部替换成空）去掉注释；所以 `G1 X1;` 这种空注释原样保留。
+//! 构造时先找注释内容，**注释内容非空**才
+//! （用正则 `\([^\(]*\)|\s*;.*|%$` 全部替换成空）去掉注释；所以 `G1 X1;` 这种空注释原样保留。
 
 use std::sync::OnceLock;
 
@@ -20,7 +20,6 @@ impl GcodeLine {
         Self::new(raw, -1)
     }
 
-    /// 。
     pub fn new(raw: &str, number: i32) -> Self {
         let comment = comment_text(raw);
         let text = if comment.is_empty() {
@@ -37,7 +36,7 @@ fn strip_re() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"\([^(]*\)|\s*;.*|%$").expect("正则"))
 }
 
-/// `d.d.a(String)`：去掉 `(...)`、`;...`、行尾 `%`。
+/// 去掉 `(...)`、`;...`、行尾 `%`。
 pub fn strip_comments(s: &str) -> String {
     strip_re().replace_all(s, "").into_owned()
 }
@@ -46,7 +45,7 @@ fn is_java_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
 }
 
-/// `d.d.b(String)`：正则 `(?<=\()[^\(\)]*|(?<=\;).*|%` 第一次 `find()` 的内容，没有就是空串。
+/// 正则 `(?<=\()[^\(\)]*|(?<=\;).*|%` 第一次 `find()` 的内容，没有就是空串。
 ///
 /// Rust 的 regex 不支持后顾，这里按标准的查找顺序手写：从左到右逐个位置试，
 /// 每个位置依次试三个分支，先成功的算。

@@ -11,6 +11,7 @@ encoding_rs = "0.8"
 thiserror.workspace = true
 zip.workspace = true
 roxmltree = "0.20.0"
+bh-xml = { path = "../bh-xml" }
 regex = "1.11.1"
 
 [dev-dependencies]

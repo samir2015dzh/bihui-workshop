@@ -1,4 +1,4 @@
-//! 各配置类，字段名和 JSON 键与 原实现（Gson 序列化）一一对应，默认值等于 标准 字段初值。
+//! 各配置类，字段名和 JSON 键与原实现（Gson 序列化）一一对应，默认值等于 标准 字段初值。
 //! 认不出的键放进 `extra`，写回时原样保留。
 
 use serde::{Deserialize, Serialize};
@@ -13,14 +13,12 @@ macro_rules! enum_java {
         pub enum $name { $($(#[serde(rename = $s)])? $v),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$v),+];
-            /// 。
             pub fn from_ordinal(i: i32) -> Option<$name> { Self::ALL.get(usize::try_from(i).ok()?).copied() }
         }
     };
 }
 
 enum_java!(
-    /// `machine.kat.DrawQuality`
     DrawQuality { High, Medium, Low }
 );
 enum_java!(
@@ -28,22 +26,18 @@ enum_java!(
     Position { LeftUp, RightUp, LeftDown, RightDown }
 );
 enum_java!(
-    /// `data.LineAlign`
     LineAlign { Left = "LEFT", Right = "RIGHT", Center = "CENTER", Tab = "TAB" }
 );
 enum_java!(
     ContentAlign { Left, Center, Right }
 );
 enum_java!(
-    /// `machine.MachineType`
     MachineType { Ebb, Grbl, Marlin, KAt = "K_AT" }
 );
 enum_java!(
-    /// `machine.grbl.Type`
     GrblType { Servo, Stepper, Laser, ServoBachin = "Servo_bachin" }
 );
 enum_java!(
-    /// `machine.marlin.Type`
     MarlinType { Servo, Stepper, EStepper, Fan }
 );
 
@@ -52,7 +46,7 @@ fn enum_value<T: for<'de> Deserialize<'de>>(name: &str, fallback: T) -> T {
     serde_json::from_value(Value::String(name.to_string())).unwrap_or(fallback)
 }
 
-/// `model.Settings`（`settings.json`）。
+/// （`settings.json`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -140,7 +134,7 @@ impl AdvancedViewData {
     }
 }
 
-/// `data.AxesData`：坐标系。
+/// 坐标系。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AxesData {
@@ -165,7 +159,7 @@ impl AxesData {
     }
 }
 
-/// `data.FontsSetData`：排版的字距、基线、随机抖动等。
+/// 排版的字距、基线、随机抖动等。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FontsSetData {
@@ -185,6 +179,9 @@ pub struct FontsSetData {
     pub random_x_scale: Option<Vec<f32>>,
     #[serde(rename = "randomYScale")]
     pub random_y_scale: Option<Vec<f32>>,
+    /// 新加的变形和连笔；没设置过就不写进文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph: Option<Morph>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -205,9 +202,32 @@ impl FontsSetData {
             random_rotate: Some(vec![0.0, 0.0]),
             random_x_scale: Some(vec![1.0, 1.0]),
             random_y_scale: Some(vec![1.0, 1.0]),
+            morph: None,
             extra: Map::new(),
         }
     }
+}
+
+/// 笔绘工坊自己加的变形，原实现没有。全是 0 时不起作用。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Morph {
+    /// 左右倾斜的范围（度），正数向右倒。
+    pub slant: [f32; 2],
+    /// 整行上下起伏，0～100。
+    pub wave: f32,
+    /// 行距变化，0～100。
+    pub lines: f32,
+    /// 笔画弯曲，0～100。
+    pub bend: f32,
+    /// 起收点偏移，0～100。
+    pub ends: f32,
+    /// 连笔 0～5 档。
+    pub link: u8,
+    /// 折角变圆 0～8 档。
+    pub corner: u8,
+    /// 本来就带连笔的字体也处理。
+    pub link_all: bool,
 }
 
 /// `data.FontsDialogData`：选中的字体和各自的出现比例。
@@ -248,7 +268,7 @@ impl WordContentFormat {
     }
 }
 
-/// `data.PageInfo`：一页（或一个文字框）的排版参数。
+/// 一页（或一个文字框）的排版参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageInfo {
@@ -368,7 +388,7 @@ impl PageInfo {
     }
 }
 
-/// `data.WordData`：文字页保存的各页参数。
+/// 文字页保存的各页参数。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WordData {
@@ -383,13 +403,12 @@ impl WordData {
         Self::default()
     }
 
-    /// 按 `PageInfo` 解开每一页。
+    /// 按 `PageInfo` 解开每一页。读不出来的那一条跳过，不连累别的纸张。
     pub fn pages(&self, d: &DefaultConfig) -> Result<Vec<PageInfo>, serde_json::Error> {
-        self.page_infos.iter().flatten().map(|v| crate::from_value_with(v.clone(), PageInfo::defaults(d))).collect()
+        Ok(self.page_infos.iter().flatten().filter_map(|v| crate::from_value_with(v.clone(), PageInfo::defaults(d)).ok()).collect())
     }
 }
 
-/// `data.MainWindowData`。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MainWindowData {
@@ -406,7 +425,6 @@ impl MainWindowData {
     }
 }
 
-/// `data.ExportSetData`。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSetData {
@@ -422,7 +440,7 @@ impl ExportSetData {
     }
 }
 
-/// `data.MachineData`：一台机器（全局 `MachineData[].json` 里的数组元素）。
+/// 一台机器（全局 `MachineData[].json` 里的数组元素）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineData {
@@ -470,7 +488,7 @@ impl MachineControllerData {
     }
 }
 
-/// `machine.grbl.GrblSettings`（机器目录下 `Grbl.json`）。
+/// （机器目录下 `Grbl.json`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrblSettings {
@@ -512,7 +530,7 @@ impl GrblSettings {
     }
 }
 
-/// `machine.marlin.MarlinSettings`（`KATSettings` 是它的子类，字段相同）。
+/// （`KATSettings` 是它的子类，字段相同）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarlinSettings {
@@ -569,7 +587,7 @@ impl MarlinSettings {
     }
 }
 
-/// `machine.ebb.EbbSettings`（构造时调 `reset()`，所以抬落笔位置等也取出厂值）。
+/// （构造时调 `reset()`，所以抬落笔位置等也取出厂值）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EbbSettings {
@@ -595,7 +613,7 @@ impl EbbSettings {
     }
 }
 
-/// `data.a`：格子页模板。
+/// 格子页模板。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GridTemplate {
     /// 模板名称。

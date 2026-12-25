@@ -1,7 +1,7 @@
 //! XML 辅助：解码、按（命名空间, 本地名）找元素和属性，以及照 xmlbeans / 标准 口径解析数字和布尔值。
 
 use crate::model::Error;
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node};
 
 /// SpreadsheetML 主命名空间（过渡版；严格版 POI 4.0 读不了，这里顺手认一下）。
 pub const NS_MAIN: [&str; 2] = [
@@ -46,8 +46,7 @@ pub fn decode(bytes: &[u8]) -> String {
 
 pub fn parse<'a>(text: &'a str, part: &str) -> Result<Document<'a>, Error> {
     // XML 声明里写 UTF-16 而内容已经解成了 Rust 字符串时，roxmltree 不看 encoding，没关系。
-    let opt = ParsingOptions { allow_dtd: true, ..ParsingOptions::default() };
-    Document::parse_with_options(text, opt).map_err(|e| Error::Format(format!("{part} 不是合法的 XML：{e}")))
+    bh_xml::parse(text).map_err(|e| Error::Format(format!("{part} 不是合法的 XML：{e}")))
 }
 
 /// 元素是不是给定命名空间里的这个本地名。

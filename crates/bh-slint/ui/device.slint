@@ -1,0 +1,426 @@
+// 右侧设备栏：连接、手动控制、刀路统计、书写队列、指令监控台和底部书写任务舱。
+import { T, U, QueueRow } from "theme.slint";
+import { Ico, Tap, Btn, Inp, Sel, Chk, Lbl, Scroll } from "widgets.slint";
+
+export global D {
+  in property <string> machine: "默认写字机";
+  in property <[string]> ports;
+  in property <int> port-index;
+  in property <[string]> bauds;
+  in property <int> baud-index;
+  in property <bool> online;
+  // 选区书写开着
+  in property <bool> pick-on;
+  in property <bool> streaming;
+  // 有好几页时现在是第几页，只有一页是 0
+  in property <int> write-page;
+  in property <[string]> macros;
+  in property <bool> paused;
+  in property <bool> waiting-paper;
+  // 写字机正在自己从 SD 卡打印
+  in property <bool> sd-printing;
+  in property <string> status: "状态：未连接";
+  in property <string> jog-step: "1";
+  in property <string> z-step: "1";
+  in property <bool> hide-jog;
+  in property <bool> hide-ebb;
+  in property <string> st-paths: "0 / 0";
+  in property <string> st-len: "0.0 mm";
+  in property <string> st-bbox: "0.0 × 0.0 mm";
+  in property <bool> ext;
+  in property <[QueueRow]> queue;
+  in property <bool> queue-running;
+  in property <string> copies: "1";
+  in property <string> api: "API :8899";
+  in property <string> log: "就绪。";
+  in property <int> raw-seq;
+  in property <float> pct;
+  in property <int> tempo: 1;
+  in property <bool> tip;
+  in property <string> resume;
+  /// 自动排版超出一页时：「放下一页（还剩 N 页）」，没有就是空
+  in property <string> next-page;
+  in property <string> eta: "预计用时 00:00:00";
+  in property <string> elapsed: "已用时 00:00:00";
+}
+
+component Card inherits Rectangle {
+  background: T.panel; border-radius: 11px; border-width: 1px;
+  border-color: hv.has-hover ? T.line-strong.mix(T.line, 75%) : T.line;
+  drop-shadow-blur: 2px; drop-shadow-offset-y: 1px; drop-shadow-color: T.shadow-xs;
+  vertical-stretch: 0;
+  hv := TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+  VerticalLayout { padding: 11px; padding-left: 12px; padding-right: 12px; spacing: 8px; alignment: start; @children }
+}
+
+component Head inherits Text {
+  font-size: 12.5px; font-weight: 600; color: T.text; vertical-alignment: center;
+}
+
+// k：0 角 1 轴 2 中
+component Jog inherits Rectangle {
+  in property <string> t;
+  in property <image> i;
+  in property <int> k;
+  in property <bool> off;
+  in property <string> tip;
+  callback clicked;
+  property <color> fg: k == 1 ? T.accent-text : k == 2 ? T.text : ta.has-hover && !off ? T.text : T.muted;
+  height: 34px; horizontal-stretch: 1; preferred-width: 0; min-width: 0;
+  border-radius: 8px; border-width: 1px;
+  background: k == 1 ? (ta.has-hover && !off ? T.accent-med : T.accent-soft) : ta.has-hover && !off ? T.field-hover : k == 2 ? T.panel : T.panel-subtle;
+  border-color: k == 1 ? T.accent-border : k == 2 || (ta.has-hover && !off) ? T.line-strong : T.line;
+  transform-scale: ta.pressed && !off ? 0.93 : 1;
+  // 没连机、正在书写时点了没反应：要看得出来（和 Btn 一样淡下去）
+  opacity: off ? 0.42 : 1;
+  animate transform-scale { duration: 150ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  animate background { duration: T.still ? 0ms : 150ms; easing: ease; }
+  animate opacity { duration: 160ms; easing: ease; }
+  ta := Tap { tip: root.tip; enabled: !off; clicked => { root.clicked(); } }
+  HorizontalLayout {
+    alignment: center; spacing: 4px;
+    VerticalLayout { alignment: center; Ico { source: i; c: fg; } }
+    Text { text: t; vertical-alignment: center; font-size: k == 0 ? 11px : 11.5px; font-weight: k == 0 ? 500 : 600; color: fg; }
+  }
+}
+
+component Pill inherits Rectangle {
+  in property <string> t;
+  in property <bool> on;
+  in property <bool> off;
+  callback clicked;
+  height: 16px; border-radius: 5px;
+  background: on ? T.panel : transparent;
+  opacity: off ? 0.42 : 1;
+  animate opacity { duration: 160ms; easing: ease; }
+  drop-shadow-blur: on ? 2px : 0px; drop-shadow-offset-y: on ? 1px : 0px; drop-shadow-color: on ? T.shadow-xs : transparent;
+  ta := Tap { enabled: !off; clicked => { root.clicked(); } }
+  HorizontalLayout { padding-left: 5.5px; padding-right: 5.5px; Text { text: t; font-family: T.mono; font-size: 10.5px; font-weight: 600; color: on ? T.accent-text : ta.has-hover && !off ? T.text : T.muted; vertical-alignment: center; } }
+}
+
+component Stat inherits Rectangle {
+  in property <string> k;
+  in property <string> v;
+  in property <bool> slim;
+  height: slim ? 43px : 46px; horizontal-stretch: 1; preferred-width: 0; min-width: 0;
+  background: T.panel-subtle; border-radius: 8px; border-width: 1px; border-color: T.line;
+  Text { x: slim ? 9px : 10px; y: slim ? 6px : 7px; text: k; font-size: 10.5px; color: T.muted; }
+  Text { x: slim ? 9px : 10px; y: parent.height - (slim ? 6px : 7px) - self.height; text: v; font-size: slim ? 12px : 13px; font-weight: 700; color: T.text; }
+}
+
+// 快慢三档
+component Tempo inherits Rectangle {
+  height: 30px; border-radius: 15px; border-width: 1px; border-color: T.line; background: T.field;
+  Rectangle {
+    x: 3px + D.tempo * (parent.width - 6px) / 3; y: 3px; width: (parent.width - 6px) / 3; height: 24px; border-radius: 12px;
+    background: T.panel; border-width: 1px; border-color: T.line-strong; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: T.shadow-xs;
+    animate x { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+  }
+  for n[i] in [{ t: "静音", c: #22a06b, tip: "写得慢、声音小，适合夜里" }, { t: "推荐", c: #2f6fed, tip: "按机器设置里的速度写" }, { t: "狂速", c: #f08a24, tip: "临时调高机器加速度，写完改回；先拿废纸试" }]: Rectangle {
+    x: 3px + i * (parent.width - 6px) / 3; width: (parent.width - 6px) / 3;
+    Tap { tip: n.tip; clicked => { U.act("tempo", i); } }
+    HorizontalLayout {
+      alignment: center; spacing: 5px;
+      VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: n.c; opacity: D.tempo == i ? 1 : 0.45; } }
+      Text { text: n.t; font-size: 12px; font-weight: D.tempo == i ? 700 : 500; color: D.tempo == i ? T.text : T.muted; vertical-alignment: center; }
+    }
+  }
+}
+
+component EBtn inherits Btn {
+  sz: 2; horizontal-stretch: 1; preferred-width: 0; min-width: 0; px: 2px;
+}
+
+component QItem inherits Rectangle {
+  in property <QueueRow> q;
+  height: 26px; border-radius: 6px;
+  background: q.state == 1 ? T.accent-soft : ta.has-hover ? T.field-hover : transparent;
+  opacity: q.state == 2 ? 0.65 : 1;
+  ta := Tap { tip: q.tip; clicked => { U.act("q-check", q.id); } }
+  property <color> fg: q.state == 1 ? T.accent-text : T.text;
+  HorizontalLayout {
+    padding-left: 6px; padding-right: 6px; spacing: 6px;
+    VerticalLayout { alignment: center; Chk { on: q.checked; toggled => { U.act("q-check", q.id); } } }
+    Text { text: q.label; horizontal-stretch: 1; min-width: 0; font-size: 11.5px; font-weight: q.state == 1 ? 600 : 400; color: fg; overflow: elide; vertical-alignment: center; }
+    for b in [q.copies, q.status]: VerticalLayout {
+      alignment: center;
+      Rectangle {
+        height: 18px; border-radius: 9px; border-width: 1px; background: T.panel; border-color: q.state == 1 ? T.accent-border : T.line;
+        HorizontalLayout { padding-left: 6px; padding-right: 6px; Text { text: b; font-size: 10.5px; color: q.state == 1 ? T.accent-text : T.muted; vertical-alignment: center; } }
+      }
+    }
+  }
+}
+
+export component DevicePanel inherits Rectangle {
+  property <bool> console-open: true;
+  property <angle> port-spin;
+  // 点刷新转一圈：不配动画的话一下子转满 360° 等于没动
+  animate port-spin { duration: 400ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+  property <bool> man-off: !D.online || D.streaming;
+  background: T.panel;
+  TouchArea { mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+  VerticalLayout {
+    sc := Scroll {
+      vertical-stretch: 1;
+      ch: body.preferred-height;
+      body := VerticalLayout {
+        x: 0; y: 0; width: sc.width - sc.sbw; height: self.preferred-height;
+        padding: 10px; padding-left: 11px; padding-right: 11px; spacing: 9px; alignment: start;
+
+        // 1. 设备连接
+        Card {
+          HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout { alignment: center; Ico { source: @image-url("icons/cpu.svg"); c: T.accent-text; } }
+            Head { text: D.machine; horizontal-stretch: 1; overflow: elide; }
+            Btn { t: "切换机型"; sz: 2; horizontal-stretch: 0; clicked => { U.act("machine", ""); } }
+          }
+          HorizontalLayout {
+            spacing: 7px;
+            Lbl { text: "端口"; width: 34px; }
+            Sel { horizontal-stretch: 1; opts: D.ports; index: D.port-index; off: D.online; pick(i) => { U.act("port", i); } }
+            VerticalLayout {
+              alignment: center;
+              Btn {
+                width: 30px; h: 16px; px: 0px; sz: 1; ico: @image-url("icons/refresh.svg"); ico-s: 14px; spin: port-spin; off: D.online;
+                tip: "刷新可用端口列表（仅枚举名称，绝不主动打开端口）";
+                clicked => { port-spin += 360deg; U.act("ports-refresh", ""); }
+              }
+            }
+          }
+          HorizontalLayout {
+            spacing: 7px;
+            Lbl { text: "速率"; width: 34px; }
+            Sel { horizontal-stretch: 1; opts: D.bauds; index: D.baud-index; off: D.online; pick(i) => { U.act("baud", i); } }
+            VerticalLayout { alignment: center; Btn { width: 74px; sz: 1; st: D.online ? 0 : 1; t: D.online ? "断开" : "连接"; clicked => { U.act("connect", ""); } } }
+          }
+          Rectangle {
+            background: T.panel-subtle; border-radius: 6px;
+            VerticalLayout { padding: 4px; padding-left: 8px; padding-right: 8px; Text { text: D.status; font-size: 11px; color: T.muted; wrap: word-wrap; } }
+          }
+        }
+
+        // 2. 手动控制
+        if !D.hide-jog: Card {
+          VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout { Head { text: "手动控制"; horizontal-stretch: 1; } Btn { t: "点哪写哪…"; sz: 2; st: 2; horizontal-stretch: 0; tip: "看着摄像头画面点一下，笔尖抬着移到纸上同一处"; clicked => { U.act("aim", ""); } } }
+            VerticalLayout { alignment: center; Rectangle {
+              height: 27px; border-radius: 7px; border-width: 1px; border-color: T.line; background: T.field;
+              HorizontalLayout {
+                padding: 3px; spacing: 1px; alignment: start;
+                for p in ["0.1", "1", "5", "10", "50", "100"]: VerticalLayout { alignment: center; Pill { t: p; on: p == D.jog-step; off: man-off; clicked => { U.act("jog-step", p); } } }
+                VerticalLayout { alignment: center; Inp { num: true; step: 0.1; lo: 0.01; v: D.jog-step; width: 54px; height: 21px; px: 5px; fs: 11.5px; off: man-off; tip: "自定义点动距离 (mm)；连机后也可用键盘方向键点动"; commit(v) => { U.act("jog-step", v); } } }
+                Text { text: " mm"; font-family: T.mono; font-size: 10px; font-weight: 600; color: T.muted-soft; vertical-alignment: center; }
+              }
+            } }
+          }
+          GridLayout {
+            spacing: 5px;
+            Row {
+              Jog { t: "抬笔"; i: @image-url("icons/penUp.svg"); tip: "舵机/步进抬笔"; off: man-off; clicked => { U.act("sact", "penUp"); } }
+              Jog { t: "Y+"; i: @image-url("icons/arrowUp.svg"); k: 1; tip: "向 Y+ 移动"; off: man-off; clicked => { U.act("jog", "0,1"); } }
+              Jog { t: "落笔"; i: @image-url("icons/penDown.svg"); tip: "舵机/步进落笔"; off: man-off; clicked => { U.act("sact", "penDown"); } }
+            }
+            Row {
+              Jog { t: "X-"; i: @image-url("icons/arrowLeft.svg"); k: 1; tip: "向 X- 移动"; off: man-off; clicked => { U.act("jog", "-1,0"); } }
+              Jog { t: "回零点"; i: @image-url("icons/home.svg"); k: 2; tip: "快速回到当前工作零点 (0, 0)"; off: man-off; clicked => { U.act("sact", "goHome"); } }
+              Jog { t: "X+"; i: @image-url("icons/arrowRight.svg"); k: 1; tip: "向 X+ 移动"; off: man-off; clicked => { U.act("jog", "1,0"); } }
+            }
+            Row {
+              Jog { t: "设零点"; i: @image-url("icons/target.svg"); tip: "将当前笔尖位置设为工作零点"; off: man-off; clicked => { U.act("sact", "setZero"); } }
+              Jog { t: "Y-"; i: @image-url("icons/arrowDown.svg"); k: 1; tip: "向 Y- 移动"; off: man-off; clicked => { U.act("jog", "0,-1"); } }
+              Jog { t: "走刀预览"; i: @image-url("icons/routePlay.svg"); tip: "在画布上播放走刀预览动画"; clicked => { U.act("sim-toggle", ""); } }
+            }
+          }
+          HorizontalLayout {
+            height: 25px; spacing: 5px;
+            Lbl { text: "Z 轴微调"; }
+            VerticalLayout { alignment: center; Btn { t: "Z+"; sz: 2; off: man-off; tip: "把 Z 轴抬高 " + D.z-step + " 毫米"; clicked => { U.act("zjog", "-1"); } } }
+            VerticalLayout { alignment: center; Btn { t: "Z-"; sz: 2; off: man-off; tip: "把 Z 轴降低 " + D.z-step + " 毫米"; clicked => { U.act("zjog", "1"); } } }
+            Rectangle { horizontal-stretch: 1; }
+            Lbl { text: "步长"; width: 34px; }
+            VerticalLayout { alignment: center; Inp { num: true; step: 0.1; lo: 0.05; v: D.z-step; width: 58px; height: 23px; px: 6px; fs: 11.5px; off: man-off; tip: "Z 轴单次点动步长 (mm)"; commit(v) => { U.act("z-step", v); } } }
+            Text { text: "mm"; font-family: T.mono; font-size: 10px; color: T.muted-soft; vertical-alignment: center; width: 24.8px; }
+          }
+          HorizontalLayout {
+            spacing: 5px;
+            if !D.hide-ebb: EBtn { t: "归零"; off: man-off; tip: "执行机械限位归零 ($H / G28)"; clicked => { U.act("sact", "homing"); } }
+            if !D.hide-ebb: EBtn { t: "急停"; off: !D.online; tip: "马上停下并抬笔，不等已经发出去的十几段走完（书写中也能按）。停在半路时位置可能不准，续写前先回原点或重新对位"; clicked => { U.act("sact", "reset"); } }
+            if !D.hide-ebb: EBtn { t: "解锁"; off: man-off; tip: "解除限位或警报锁定 ($X)"; clicked => { U.act("sact", "unlock"); } }
+            EBtn { t: "关电机"; st: 4; off: man-off; tip: "释放步进电机锁止力矩，便于手推调笔"; clicked => { U.act("sact", "sleep"); } }
+          }
+          HorizontalLayout {
+            spacing: 5px;
+            for n in 3: EBtn { t: "快捷宏 " + (n + 1); off: man-off; tip: D.macros[n]; clicked => { U.act("macro", n + 1); } }
+          }
+        }
+
+        // 3. 刀路统计与文件
+        Card {
+          HorizontalLayout { Head { text: "刀路统计与文件"; horizontal-stretch: 1; } Btn { t: "高级导出…"; sz: 2; st: 2; horizontal-stretch: 0; clicked => { U.act("menu-export-dialog", ""); } } }
+          HorizontalLayout { spacing: 6px; Stat { k: "笔画段 / 节点"; v: D.st-paths; } Stat { k: "落笔书写总长"; v: D.st-len; } }
+          Stat { k: "刀路范围（最大 X × 最大 Y）"; v: D.st-bbox; slim: true; }
+          HorizontalLayout {
+            spacing: 6px;
+            EBtn { sz: 1; t: "导出 G-code"; clicked => { U.act("menu-export-gcode", ""); } }
+            EBtn { sz: 1; t: "导出全部页"; clicked => { U.act("menu-export-all-gcode", ""); } }
+          }
+          HorizontalLayout {
+            spacing: 6px;
+            EBtn { sz: 1; t: "加载外部 G-code"; clicked => { U.act("ext-open", ""); } }
+            EBtn { sz: 1; t: "恢复画布刀路"; off: !D.ext; clicked => { U.act("ext-clear", ""); } }
+          }
+        }
+
+        // 4. 书写队列
+        Card {
+          HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout { alignment: center; Ico { source: @image-url("icons/listQueue.svg"); c: T.accent-text; } }
+            Head { text: "书写队列 (" + D.queue.length + ")"; horizontal-stretch: 1; }
+            Btn { t: D.queue-running ? "队列运行中" : "启动队列"; sz: 2; st: 1; horizontal-stretch: 0; off: man-off || D.queue.length == 0; clicked => { U.act("q-start", ""); } }
+          }
+          HorizontalLayout {
+            spacing: 5px;
+            EBtn { t: "+当前页"; tip: "将当前页加入书写队列"; clicked => { U.act("q-cur", ""); } }
+            EBtn { t: "+全部页"; tip: "将全部页加入书写队列"; clicked => { U.act("q-all", ""); } }
+            EBtn { t: "+范围页"; tip: "输入页码范围（如 1~5、8）加入队列"; clicked => { U.act("q-range", ""); } }
+            EBtn { t: "+文件夹"; tip: "递归扫描文件夹内 .gcode 加入队列"; clicked => { U.act("q-dir", ""); } }
+          }
+          Rectangle {
+            height: D.queue.length == 0 ? 62px : min(D.queue.length * 28px + 6px, 132px);
+            border-radius: 8px; border-width: 1px; border-color: T.line; background: T.field;
+            if D.queue.length == 0: Text { width: parent.width - 24px; text: "暂无队列项（支持多页连写与 K_AT 自动换纸）"; wrap: word-wrap; font-size: 11.5px; color: T.muted; horizontal-alignment: center; }
+            if D.queue.length > 0: Scroll {
+              x: 4px; y: 4px; width: parent.width - 6px; height: parent.height - 8px; ch: D.queue.length * 28px - 2px;
+              for q[i] in D.queue: QItem { x: 0; y: i * 28px; width: parent.width - 8px; q: q; }
+            }
+          }
+          HorizontalLayout {
+            spacing: 4px; height: 23px;
+            VerticalLayout { alignment: center; Inp { num: true; lo: 1; hi: 999; v: D.copies; width: 52px; height: 23px; px: 6px; fs: 11.5px; tip: "勾选条目（未勾选则全部）的重复份数"; commit(v) => { U.act("q-copies", v); } } }
+            VerticalLayout { alignment: center; Btn { t: "设份数"; sz: 2; off: D.queue-running; clicked => { U.act("q-setcopies", ""); } } }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; Btn { t: "移除"; sz: 2; clicked => { U.act("q-del", ""); } } }
+            VerticalLayout { alignment: center; Btn { t: "清空"; sz: 2; clicked => { U.act("q-clear", ""); } } }
+          }
+        }
+
+        // 5. 指令监控台
+        Rectangle {
+          background: T.panel; border-radius: 11px; border-width: 1px; border-color: T.line; clip: true; vertical-stretch: 0;
+          height: console-open ? 175px : 36px;
+          animate height { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+          Rectangle {
+            x: 1px; y: 1px; width: parent.width - 2px; height: 34px; background: ct.has-hover ? T.panel-subtle : transparent; border-radius: 10px;
+            ct := Tap { clicked => { console-open = !console-open; } }
+            HorizontalLayout {
+              padding-left: 11px; padding-right: 11px; spacing: 6px;
+              VerticalLayout { alignment: center; Ico { source: @image-url("icons/terminal.svg"); c: T.accent-text; } }
+              Head { text: "指令监控台"; horizontal-stretch: 1; }
+              Text { text: D.api; font-size: 11px; font-weight: 500; color: T.muted; vertical-alignment: center; }
+              VerticalLayout {
+                alignment: center;
+                Ico { source: @image-url("icons/chevronDown.svg"); c: T.muted; transform-rotation: console-open ? 0deg : -90deg; animate transform-rotation { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+              }
+            }
+          }
+          Rectangle {
+            x: 12px; y: 43px; width: parent.width - 24px; height: 86px; border-radius: 7px; border-width: 1px; border-color: T.line; background: T.field;
+            lg := Scroll {
+              x: 9px; y: 7px; width: parent.width - 12px; height: parent.height - 14px; ch: lt.preferred-height;
+              lt := TextInput {
+                x: 0; y: 0; width: lg.width - 8px; height: self.preferred-height; text: D.log; read-only: true; single-line: false; wrap: char-wrap;
+                font-family: T.mono; font-size: 11px; color: T.muted; line-height-factor: 1.23; text-cursor-width: 0px;
+                selection-background-color: T.accent.with-alpha(30%); selection-foreground-color: T.text;
+                changed text => { lg.pos = min(0px, lg.height - self.preferred-height); }
+                // 只读日志：除了复制、全选，按键一律吃掉，免得 Delete、Ctrl+Z、方向键冒到画布上删改元素
+                key-pressed(e) => {
+                  if (e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "a" || e.text == "A")) { return reject; }
+                  accept
+                }
+              }
+            }
+          }
+          HorizontalLayout {
+            x: 12px; y: 136px; width: parent.width - 24px; height: 28px; spacing: 7px;
+            raw := Inp {
+              ph: "输入 G-code 指令回车发送..."; horizontal-stretch: 1; v: ""; live: true;
+              property <int> seq: D.raw-seq;
+              changed seq => { self.clear(); }
+              commit(v) => { U.put("raw-text", v); }
+              enter(v) => { U.act("raw-send", ""); }
+            }
+            VerticalLayout { alignment: center; Btn { t: "发送"; sz: 1; clicked => { U.act("raw-send", ""); } } }
+            VerticalLayout { alignment: center; Btn { t: "清空"; sz: 1; tip: "清空命令监控日志"; clicked => { U.act("log-clear", ""); } } }
+          }
+        }
+      }
+    }
+
+    // 底部书写任务舱
+    Rectangle {
+      vertical-stretch: 0; height: 234px;
+      background: @linear-gradient(180deg, T.panel-subtle, T.panel);
+      Rectangle { y: 0; height: 1px; background: T.line; }
+      VerticalLayout {
+        padding: 12px; spacing: 7px; alignment: start;
+        HorizontalLayout {
+          height: 23px; spacing: 6px;
+          Text { text: "书写任务控制"; font-size: 12.5px; font-weight: 700; color: T.text; vertical-alignment: center; horizontal-stretch: 1; }
+          Btn { t: "路径查看"; sz: 2; horizontal-stretch: 0; tip: "打开独立黑底实时路径查看器"; clicked => { U.act("menu-path-viewer", ""); } }
+          Text { text: Math.round(D.pct) + "%"; font-family: T.mono; font-size: 12px; font-weight: 700; color: T.accent-text; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+          spacing: 6px; height: 30px;
+          Tempo { horizontal-stretch: 1; }
+          VerticalLayout { alignment: center; Btn { t: "笔锋"; sz: 2; st: D.tip ? 2 : 0; horizontal-stretch: 0; tip: D.tip ? "笔锋开着，点开调整" : "让笔画有轻重快慢"; clicked => { U.act("tip", ""); } } }
+          VerticalLayout { alignment: center; Btn { t: "数值"; sz: 2; horizontal-stretch: 0; tip: "改静音、狂速两档的速度、加速度和等待时间"; clicked => { U.act("tempo-set", ""); } } }
+        }
+        HorizontalLayout { height: 15px; Lbl { text: D.eta; font-weight: 400; horizontal-stretch: 1; } Lbl { text: D.elapsed; font-weight: 400; } }
+        Rectangle {
+          height: 7px; border-radius: 3.5px; background: T.field; clip: true;
+          Rectangle { x: 0; width: parent.width * Math.clamp(D.pct, 0, 100) / 100; border-radius: 3.5px; background: @linear-gradient(90deg, T.accent, T.accent.mix(#38bdf8, 65%)); animate width { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+          Rectangle { border-radius: 3.5px; border-width: 1px; border-color: T.line; }
+        }
+        Rectangle {
+          property <bool> off: !D.online || D.streaming;
+          height: 40px; border-radius: 10px; background: T.accent; opacity: self.off ? 0.42 : 1;
+          drop-shadow-blur: 8px; drop-shadow-offset-y: 2px; drop-shadow-color: T.accent.with-alpha(28%);
+          transform-scale: wt.pressed ? 0.96 : 1;
+          animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+          wt := Tap { enabled: !parent.off; tip: D.hide-jog ? "" : D.write-page > 0 ? "只写现在看着的这一页；要连着写几页，把页面加进上面的书写队列" : ""; clicked => { U.act("write-start", ""); } }
+          HorizontalLayout {
+            alignment: center; spacing: 5px;
+            VerticalLayout { alignment: center; Ico { source: @image-url("icons/play.svg"); c: white; } }
+            Text { text: D.streaming ? "正在书写…" : !D.online ? "先连接写字机" : D.write-page > 0 && !D.hide-jog ? "开始书写（第 " + D.write-page + " 页）" : "开始书写"; color: white; font-size: 13.5px; font-weight: 700; letter-spacing: 0.4px; vertical-alignment: center; }
+          }
+        }
+        // 只写一部分、从中间接着写：一直摆在「开始书写」下面，不用去菜单里找
+        HorizontalLayout {
+          spacing: 6px;
+          EBtn { sz: 1; st: D.pick-on ? 2 : 0; off: D.streaming; ico-s: 12px; ico: @image-url("icons/pickWrite.svg"); t: D.pick-on ? "退出选区书写" : "选区书写"; tip: D.pick-on ? "恢复写整页" : "只写一部分：在页面上框住要写的几块，再点「只写选中」，位置不变"; clicked => { U.act("pick-toggle", ""); } }
+          // 有没写完的页时，下面那一行就是续写，这里不重复
+          if D.resume == "" || D.streaming || D.waiting-paper || D.sd-printing: EBtn { sz: 1; off: D.streaming; ico-s: 12px; ico: @image-url("icons/routePlay.svg"); t: "断点续写"; tip: "上次没写完的那一页，从断掉的那一笔接着写"; clicked => { U.act("resume", ""); } }
+        }
+        if D.resume != "" && !D.streaming && !D.waiting-paper && !D.sd-printing: HorizontalLayout {
+          EBtn { sz: 1; st: 2; ico-s: 12px; ico: @image-url("icons/play.svg"); t: D.resume; tip: "打开续写窗口，从断掉的那一笔接着写"; clicked => { U.act("resume", ""); } }
+        }
+        if (D.resume == "" && D.next-page == "") || D.streaming || D.waiting-paper || D.sd-printing: HorizontalLayout {
+          spacing: 6px;
+          EBtn { sz: 1; off: !D.streaming; ico-s: 12px; ico: D.paused ? @image-url("icons/play.svg") : @image-url("icons/pause.svg"); t: D.paused ? "继续书写" : "暂停"; clicked => { U.act("write-pause", ""); } }
+          EBtn { sz: 1; st: 3; off: !D.streaming && !D.waiting-paper && !D.sd-printing; t: "紧急终止"; tip: "不写了：不再发后面的内容，抬笔回到起点。要当场停住用「急停」"; clicked => { U.act("write-stop", ""); } }
+        }
+        // 没在书写时，「放下一页」顶替灰着的暂停 / 终止那一行（续写优先）
+        if D.resume == "" && D.next-page != "" && !D.streaming && !D.waiting-paper && !D.sd-printing: HorizontalLayout {
+          spacing: 6px;
+          EBtn { sz: 1; st: 2; ico-s: 12px; ico: @image-url("icons/filePlus.svg"); t: D.next-page; tip: "这页写完了：换一张空白画布，放上排版剩下的下一页（Ctrl+Z 能回到这一页）"; clicked => { U.act("rw-next", ""); } }
+          // 「放下一页（还剩 N 页）」字长：让它占大头，「不排了」按自己的宽度来，免得字被硬切掉
+          EBtn { t: "不排了"; tip: "不要排版剩下的页了"; horizontal-stretch: 0; preferred-width: 64px; clicked => { U.act("rw-drop", ""); } }
+        }
+      }
+    }
+  }
+}

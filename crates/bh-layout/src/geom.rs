@@ -1,5 +1,5 @@
 //! 路径上的几何操作，的 `c`（平移）、`d`（缩放）、`a(角度, cx, cy)`（绕点旋转）、`f()`（包围盒）、
-//! `a(float)`（简化）。变换一律经 `j.a`：单位矩阵 `concatenate` 一个变换实例，再 `transform(float[])`，
+//! `a(float)`（简化）。变换一律走同一条路：单位矩阵 `concatenate` 一个变换实例，再 `transform(float[])`，
 //! 和 标准 一样走 `AffineTransform` 的分支（`bh_svg::affine` 是它的逐行移植）。
 
 use bh_gcode::{Path, LINE, MOVE};
@@ -11,17 +11,15 @@ fn apply(p: &mut Path, t: Affine) {
     a.transform_f32(&mut p.coords);
 }
 
-/// `e.c(dx, dy)`。
 pub fn translate(p: &mut Path, dx: f32, dy: f32) {
     apply(p, Affine::translate_instance(dx as f64, dy as f64));
 }
 
-/// `e.d(sx, sy)`。
 pub fn scale(p: &mut Path, sx: f32, sy: f32) {
     apply(p, Affine::scale_instance(sx as f64, sy as f64));
 }
 
-/// `e.a(角度, cx, cy)`：绕 (cx, cy) 转若干度。
+/// 绕 (cx, cy) 转若干度。
 pub fn rotate_about(p: &mut Path, deg: f32, cx: f32, cy: f32) {
     apply(p, Affine::rotate_instance_about(to_radians(deg as f64), cx as f64, cy as f64));
 }
@@ -63,7 +61,7 @@ impl Rect {
     }
 }
 
-/// `e.f()`：逐点取最值，初值 NaN。
+/// 逐点取最值，初值 NaN。
 pub fn bounds(p: &Path) -> Rect {
     let mut q = Rect::NAN;
     for pt in p.coords.as_chunks::<2>().0 {
@@ -84,7 +82,6 @@ pub fn bounds(p: &Path) -> Rect {
     q
 }
 
-/// 。
 pub fn bounds_all(list: &[Path]) -> Rect {
     let mut q = Rect::NAN;
     for p in list {
@@ -93,7 +90,7 @@ pub fn bounds_all(list: &[Path]) -> Rect {
     q
 }
 
-/// `e.a(float)`：每一笔（移动点到下一个移动点之间）单独跑原生 RDP，拼回去；首点为移动，其余为画线。
+/// 每一笔（移动点到下一个移动点之间）单独跑原生 RDP，拼回去；首点为移动，其余为画线。
 pub fn simplify(p: &mut Path, eps: f32) {
     if !eps.is_finite() || eps <= 0.0 {
         return;
@@ -118,6 +115,11 @@ pub fn simplify(p: &mut Path, eps: f32) {
         }
         seg.push(p.coords[2 * i]);
         seg.push(p.coords[2 * i + 1]);
+    }
+    if !p.joins.is_empty() {
+        let at = |c: &[f32], i: usize| (c[2 * i].to_bits(), c[2 * i + 1].to_bits());
+        let old: std::collections::HashSet<_> = p.joins.iter().map(|i| at(&p.coords, *i as usize)).collect();
+        p.joins = (0..types.len()).filter(|i| types[*i] == LINE && old.contains(&at(&coords, *i))).map(|i| i as u32).collect();
     }
     p.coords = coords;
     p.types = types;

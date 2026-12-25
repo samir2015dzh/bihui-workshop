@@ -47,7 +47,6 @@ pub struct SettingInfo {
 }
 
 /// 查 `$N` 的说明：按英文逗号拆成「名称,单位,说明」（说明里可以再有逗号）。没有这一项时返回 `None`
-/// 。
 pub fn grbl_setting_info(id: i32) -> Option<SettingInfo> {
     let idx = GRBL_SETTING_INFO.binary_search_by_key(&id, |&(n, _)| n).ok()?;
     let mut parts = GRBL_SETTING_INFO[idx].1.splitn(3, ',');

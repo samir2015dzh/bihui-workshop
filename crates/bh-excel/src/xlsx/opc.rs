@@ -10,7 +10,14 @@ pub struct Package<'d> {
     /// 规范化后的部件名（不带开头的 `/`）→ zip 条目序号；另存一份小写的，部件名按 OPC 不分大小写。
     names: HashMap<String, usize>,
     lower: HashMap<String, usize>,
+    /// 已经解压出来的字节数（所有部件累计），防 zip 炸弹：单个部件不大、但部件很多或反复读
+    total: u64,
 }
+
+/// 单个部件解压后的上限。正常表格的 sheet XML 远小于这个数（导入网格本身也只有一万行）。
+const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
+/// 整个包累计解压的上限。
+const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub struct Relationship {
     pub id: String,
@@ -31,7 +38,7 @@ impl<'d> Package<'d> {
                 names.entry(n).or_insert(i);
             }
         }
-        Ok(Package { zip, names, lower })
+        Ok(Package { zip, names, lower, total: 0 })
     }
 
     fn index(&self, part: &str) -> Option<usize> {
@@ -44,14 +51,18 @@ impl<'d> Package<'d> {
 
     /// 读部件的字节；没有这个部件时 `None`。
     pub fn read(&mut self, part: &str) -> Result<Option<Vec<u8>>, Error> {
-        const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
         let Some(i) = self.index(part) else { return Ok(None) };
         let f = self.zip.by_index(i).map_err(|e| Error::Format(format!("读 {part} 失败：{e}")))?;
-        let mut buf = Vec::with_capacity(f.size().min(1 << 24) as usize);
-        f.take(MAX_PART_BYTES + 1).read_to_end(&mut buf)?;
+        let budget = MAX_PART_BYTES.min(MAX_TOTAL_BYTES.saturating_sub(self.total));
+        let mut buf = Vec::with_capacity(f.size().min(budget).min(1 << 24) as usize);
+        f.take(budget + 1).read_to_end(&mut buf)?;
         if buf.len() as u64 > MAX_PART_BYTES {
             return Err(Error::Format(format!("部件 {part} 解压体积超出上限")));
         }
+        if buf.len() as u64 > budget {
+            return Err(Error::Format("压缩包解压总体积超出上限".into()));
+        }
+        self.total += buf.len() as u64;
         Ok(Some(buf))
     }
 

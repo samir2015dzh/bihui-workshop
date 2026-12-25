@@ -132,6 +132,7 @@ proptest! {
                 offset_y: 0.0,
                 start_gcode: String::new(),
                 end_gcode: String::new(),
+                tip: None,
             };
             let dialect = if flag {
                 Dialect::Ebb(EbbSettings::default())

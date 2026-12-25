@@ -5,7 +5,7 @@
 use bh_config::model::{PageInfo, WordContentFormat};
 use bh_gcode::Path;
 
-use crate::layout::{first_line_offset, indent_paragraphs, Ctx};
+use crate::layout::{first_line_offset, has_ink_after, indent_paragraphs, Ctx};
 use crate::page::Canvas;
 
 /// 笔记页排版结果（可能包含多页）。
@@ -74,6 +74,10 @@ pub fn layout_note_all(ctx: &mut Ctx, content: &str, pi: &PageInfo, fmt: &WordCo
 
     let mut pos = 0usize;
     while pos < units.len() {
+        // 上一页排完后只剩空白和换行（文末多敲的回车、空格）：不再另起一张空白页
+        if pos > 0 && !has_ink_after(&units, pos as i32) {
+            break;
+        }
         let mut page_paths = Vec::new();
         let mut used = crate::layout::layout_utf16(ctx, &units[pos..], pi, &mut page_paths, first_off);
         if used == 0 && first_off != 0.0 {
@@ -103,4 +107,60 @@ pub fn layout_note_all(ctx: &mut Ctx, content: &str, pi: &PageInfo, fmt: &WordCo
     }
 
     NotePages { pages_px }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fontlib::FontLib;
+    use crate::geom;
+    use crate::layout::tests::box_page;
+    use crate::rng::Rngs;
+    use bh_config::model::{FontsSetData, LineAlign};
+    use bh_config::DefaultConfig;
+
+    fn run(tag: &str, content: &str, pi: &PageInfo) -> NotePages {
+        let dir = crate::testkit::font_dir(tag, "甲乙,abcdef");
+        let mut fonts = FontLib::open(&dir).unwrap();
+        let mut rng = Rngs::with_seed(11);
+        let d = DefaultConfig::default();
+        let fs = FontsSetData::defaults(&d);
+        let mut fmt = WordContentFormat::defaults(&d);
+        fmt.auto_gp = false;
+        fmt.first_line_align = Some(LineAlign::Left);
+        let r = layout_note_all(&mut Ctx { fonts: &mut fonts, rng: &mut rng, fs: &fs, dpi: 96 }, content, pi, &fmt);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    fn min_x(paths: &[Path]) -> f32 {
+        paths.iter().map(|p| geom::bounds(p).a).fold(f32::MAX, f32::min)
+    }
+
+    /// 每页一行、英文单词整体挪到下一页时，词前的标点不在下一页再写一遍。
+    #[test]
+    fn page_break_before_word_does_not_repeat_punct() {
+        // 一行 7 个字：「甲甲甲,abc」放得下，「d」放不下，「abcdef」整个挪到下一页
+        let r = run("pbpunct", "甲甲甲,abcdef", &box_page(60.0, 1));
+        let counts: Vec<usize> = r.pages_px.iter().map(Vec::len).collect();
+        assert_eq!(counts, vec![4, 6], "每页字形数");
+    }
+
+    /// 同上，词前是空格：下一页不以空格开头（字从左边距开始写）。
+    #[test]
+    fn page_break_before_word_does_not_start_with_space() {
+        let r = run("pbspace", "甲甲甲 abcdef", &box_page(60.0, 1));
+        assert_eq!(r.page_count(), 2);
+        assert_eq!(r.pages_px[1].len(), 6);
+        assert!((min_x(&r.pages_px[1]) - min_x(&r.pages_px[0])).abs() < 0.01, "第二页开头多了空格");
+    }
+
+    /// 文末换行正好落在页末：不多出一张空白页。
+    #[test]
+    fn trailing_newline_at_page_end_adds_no_blank_page() {
+        let r = run("pbnl", "甲\n乙\n", &box_page(60.0, 2));
+        assert_eq!(r.page_count(), 1);
+        let r = run("pbnl2", "甲\n乙\n\n  \n", &box_page(60.0, 2));
+        assert_eq!(r.page_count(), 1, "只剩空白和换行也不另起一页");
+    }
 }

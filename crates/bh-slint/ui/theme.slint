@@ -1,0 +1,120 @@
+// 颜色、字体和共用数据结构。数值照抄 bh-app/ui/styles.css 的 :root 与 [data-theme="dark"]。
+
+export global T {
+  in-out property <bool> dark;
+  in-out property <bool> white-paper;
+  // 正在换深浅主题：底色一步到位，不渐变（不然换到一半的画面里按钮还是旧颜色）
+  in-out property <bool> still;
+  in-out property <color> accent: #2b59c3;
+  out property <color> bg: dark ? #12151c : #f3f5f8;
+  out property <color> panel: dark ? #191d26 : #ffffff;
+  out property <color> panel-subtle: dark ? #1e232e : #f8f9fb;
+  out property <color> rail: dark ? #141820 : #eef1f6;
+  out property <color> stage: dark ? #0e1117 : #e7ebf1;
+  out property <color> paper: !dark ? #ffffff : white-paper ? #fbfcfe : #1e232d;
+  out property <color> ink: dark && !white-paper ? #eef2f8 : #1b2028;
+  out property <color> guide: !dark ? #2b59c329 : white-paper ? #2b59c333 : #78a5ff2e;
+  out property <color> text: dark ? #e6ebf4 : #181d25;
+  out property <color> muted: dark ? #8f99aa : #646e7d;
+  out property <color> muted-soft: dark ? #636d7e : #949ead;
+  out property <color> line: dark ? #282f3d : #e2e6ee;
+  out property <color> line-strong: dark ? #363f52 : #cfd6e2;
+  out property <color> field: dark ? #212733 : #f6f8fb;
+  out property <color> field-hover: dark ? #283040 : #eef2f7;
+  out property <color> fieldline: dark ? #343d4f : #d6dde8;
+  out property <color> accent-soft: accent.with-alpha(dark ? 22% : 12%);
+  out property <color> accent-med: accent.with-alpha(dark ? 34% : 22%);
+  out property <color> accent-border: accent.with-alpha(dark ? 52% : 36%);
+  out property <color> accent-text: dark ? accent.mix(#ffffff, 62%) : accent;
+  out property <color> glass: dark ? #191d26d1 : #ffffffd6;
+  out property <color> glass-border: dark ? #ffffff14 : #ffffffb8;
+  out property <color> danger: dark ? #f05262 : #dc3545;
+  out property <color> danger-soft: dark ? #f0526229 : #dc35451c;
+  out property <color> ok: #10b981;
+  out property <color> warn: #d97706;
+  out property <color> snap: #ec4899;
+  out property <color> shadow-xs: dark ? #00000040 : #0f172a0a;
+  out property <color> shadow-sm: dark ? #00000057 : #0f172a12;
+  out property <color> shadow-md: dark ? #0000007a : #0f172a1f;
+  out property <color> shadow-lg: dark ? #0000009e : #0f172a33;
+  out property <string> mono: "Cascadia Mono";
+}
+
+// 界面动作统一从这里送给 Rust：id 是控件名，value 是新值。
+export global U {
+  callback act(id: string, value: string);
+  // 正在输入的内容：当场记进 Rust，免得刷新时盖掉刚打的字
+  callback put(id: string, value: string);
+  // 点了按钮之类的地方，让输入框失去焦点
+  callback blur();
+  in-out property <string> tip;
+  in-out property <length> tip-x;
+  in-out property <length> tip-y;
+  // 往指定多行输入框的光标处插入文字：先由输入框报出光标位置，Rust 改好文字后再放回光标
+  in-out property <string> ins-id;
+  in-out property <int> ins-seq;
+  in-out property <int> cur-pos;
+  in-out property <int> cur-seq;
+}
+
+// 一条画布绘制指令：0 路径，1 文字，2 纸面，3 图片
+export struct Op {
+  kind: int,
+  cmds: string,
+  fill: color,
+  stroke: color,
+  width: length,
+  dash-on: length,
+  dash-off: length,
+  round: bool,
+  vx: float,
+  vy: float,
+  vw: float,
+  vh: float,
+  x: length,
+  y: length,
+  w: length,
+  h: length,
+  text: string,
+  size: length,
+  weight: int,
+  mono: bool,
+  center: bool,
+  right: bool,
+  rot: float,
+  alpha: float,
+  img: image,
+}
+
+// 表单控件。kind 的取值见 bh-slint/src/form.rs
+export struct Cell {
+  kind: int,
+  id: string,
+  label: string,
+  text: string,
+  tip: string,
+  icon: image,
+  ico: length,
+  style: int,
+  size: int,
+  w: length,
+  s: float,
+  off: bool,
+  dim: bool,
+  on: bool,
+  opts: [string],
+  flags: [bool],
+  index: int,
+  lo: float,
+  hi: float,
+  step: float,
+  num: float,
+}
+export struct FRow { cells: [Cell], gap: length, pad: length }
+export struct FCard { kind: int, title: string, icon: image, has-icon: bool, head: [Cell], rows: [FRow] }
+
+export struct MenuItemDef { id: string, text: string, kbd: string, check: bool, sep: bool, tall: bool, danger: bool, off: bool, icon: image, id2: string, text2: string, icon2: image, off2: bool }
+export struct MenuDef { title: string, items: [MenuItemDef] }
+export struct RailItem { id: int, short: string, tip: string, icon: image, y: length }
+export struct QueueRow { id: string, label: string, tip: string, copies: string, status: string, state: int, checked: bool }
+export struct FontCard { file: string, name: string, badge: string, desc: string, foot: string, sel: bool, weight: string, cmds: string, sw: float, sh: float }

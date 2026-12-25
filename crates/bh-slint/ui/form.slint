@@ -1,0 +1,234 @@
+// 通用表单：侧栏和弹窗的内容都由 Rust 描述成「卡片 → 行 → 控件」，这里只负责画。
+import { T, U, Cell, FRow, FCard } from "theme.slint";
+import { Ico, Tap, Btn, Inp, Sel, Seg, SegMini, Chk, Switch, Range, Area, Lbl, Scroll } from "widgets.slint";
+import { Board, GridView, DropBtn } from "board.slint";
+
+component Tag inherits Rectangle {
+  in property <string> t;
+  height: 18px; border-radius: 9px; background: T.accent-soft; horizontal-stretch: 0;
+  HorizontalLayout {
+    padding-left: 7px; padding-right: 7px;
+    Text { text: t; font-size: 11px; font-weight: 600; color: T.accent-text; vertical-alignment: center; overflow: elide; max-width: 166px; }
+  }
+}
+
+component FontPick inherits Rectangle {
+  in property <[string]> tags;
+  in property <string> t;
+  in property <bool> off;
+  callback clicked;
+  vertical-stretch: 0;
+  min-height: 34px;
+  border-radius: 8px; border-width: 1px; opacity: off ? 0.5 : 1;
+  border-color: ta.has-hover ? T.accent-border : T.fieldline;
+  background: ta.has-hover ? T.field-hover : T.field;
+  ta := Tap { enabled: !off; clicked => { root.clicked(); } }
+  HorizontalLayout {
+    padding: 8px; padding-left: 11px; padding-right: 11px; spacing: 8px;
+    FlexboxLayout {
+      horizontal-stretch: 1; spacing: 4px; flex-wrap: wrap;
+      if tags.length == 0: Text { text: "未检测到手写字库"; font-size: 11.5px; color: T.muted; }
+      for x in tags: Tag { t: x; }
+    }
+    Text { text: t; font-size: 11px; font-weight: 600; color: T.accent-text; vertical-alignment: center; }
+    Rectangle { width: 4px; Path { width: 4px; height: 6px; viewbox-width: 4; viewbox-height: 6; commands: "M0 0L4 3L0 6Z"; fill: T.accent-text; } }
+  }
+}
+
+component Tile inherits Rectangle {
+  in property <string> t;
+  in property <image> i;
+  callback clicked;
+  height: 68px; border-radius: 9px; border-width: 1px;
+  border-color: ta.has-hover ? T.accent-border : T.line;
+  background: ta.has-hover ? T.panel : T.panel-subtle;
+  transform-scale: ta.pressed ? 0.96 : 1;
+  animate transform-scale { duration: 200ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  animate background, border-color { duration: T.still ? 0ms : 180ms; easing: ease; }
+  ta := Tap { clicked => { root.clicked(); } }
+  VerticalLayout {
+    y: ta.has-hover && !ta.pressed ? -1.5px : 0px;
+    height: parent.height;
+    animate y { duration: 200ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+    alignment: center; spacing: 5px;
+    HorizontalLayout {
+      alignment: center;
+      Rectangle {
+        width: 28px; height: 28px; border-radius: 8px; background: ta.has-hover ? T.accent : T.accent-soft;
+        transform-scale: ta.has-hover ? 1.06 : 1;
+        animate transform-scale { duration: 220ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+        Ico { s: 16px; source: i; c: ta.has-hover ? white : T.accent-text; }
+      }
+    }
+    Text { text: t; font-size: 11.5px; font-weight: 500; color: ta.has-hover ? T.accent-text : T.text; horizontal-alignment: center; }
+  }
+}
+
+component Layer inherits Rectangle {
+  in property <Cell> c;
+  height: 28px; border-radius: 7px; border-width: 1px;
+  border-color: c.on ? T.accent-border : transparent;
+  background: c.on ? T.accent-soft : ta.has-hover ? T.field-hover : T.panel-subtle;
+  ta := Tap { clicked => { U.act(c.id, "sel"); } double-clicked => { U.act(c.id, "edit"); } }
+  HorizontalLayout {
+    padding-left: 9px; padding-right: 9px; spacing: 6px;
+    VerticalLayout {
+      alignment: center;
+      Rectangle { height: 15px; border-radius: 4px; background: T.field; HorizontalLayout { padding-left: 5px; padding-right: 5px; Text { text: c.label; font-size: 10px; color: T.muted; vertical-alignment: center; } } }
+    }
+    Text { horizontal-stretch: 1; min-width: 0; text: c.text; font-size: 12px; font-weight: c.on ? 600 : 400; color: c.on ? T.accent-text : T.text; overflow: elide; vertical-alignment: center; }
+    Text { text: c.tip; font-family: T.mono; font-size: 10.5px; color: T.muted; vertical-alignment: center; }
+  }
+}
+
+component FileRow inherits Rectangle {
+  in property <Cell> c;
+  height: 29px; border-radius: 7px; border-width: 1px;
+  border-color: c.on ? T.accent-border : transparent;
+  background: c.on ? T.accent-soft : ta.has-hover ? T.field-hover : transparent;
+  ta := Tap { clicked => { U.act(c.id, "sel"); } double-clicked => { U.act(c.id, "open"); } }
+  HorizontalLayout {
+    padding-left: 9px; padding-right: 9px; spacing: 8px;
+    VerticalLayout { alignment: center; width: 22px; HorizontalLayout { alignment: start; Ico { s: 14px; source: c.icon; c: c.on ? T.accent-text : T.muted; } } }
+    Text { horizontal-stretch: 1; min-width: 0; text: c.text; font-size: 12.5px; color: c.on ? T.accent-text : T.text; overflow: elide; vertical-alignment: center; }
+    Text { text: c.tip; font-size: 11px; color: T.muted; vertical-alignment: center; }
+  }
+}
+
+component Chip inherits Rectangle {
+  in property <string> t;
+  in property <bool> miss;
+  callback clicked;
+  min-width: 30px; height: 28px; border-radius: 6px; border-width: 1px; opacity: miss ? 0.36 : 1;
+  border-color: ta.has-hover ? T.accent : T.line; background: ta.has-hover ? T.accent-soft : T.field;
+  ta := Tap { clicked => { root.clicked(); } }
+  HorizontalLayout { padding-left: 6px; padding-right: 6px; Text { text: t; font-size: 13px; color: T.text; horizontal-alignment: center; vertical-alignment: center; } }
+}
+
+component CellView inherits Rectangle {
+  in property <Cell> c;
+  min-width: c.w > 0px ? c.w : c.s > 0 ? 0px : lay.preferred-width;
+  preferred-width: self.min-width;
+  max-width: c.w > 0px ? c.w : c.s > 0 ? 100000px : lay.preferred-width;
+  horizontal-stretch: c.s;
+  vertical-stretch: 0;
+  opacity: c.dim ? 0.4 : 1;
+  lay := VerticalLayout {
+    spacing: 3.5px; alignment: c.label != "" ? LayoutAlignment.start : LayoutAlignment.center;
+    if c.kind == 3 && c.index == 1: Rectangle { height: 15px; Lbl { x: 0; height: 100%; text: c.label; } }
+    if c.label != "" && c.kind != 14 && c.kind < 18 && (c.kind != 3 || c.index != 1): Lbl { text: c.kind == 8 ? c.label + " (" + Math.round(c.num * 100) / 100 + ")" : c.label; wrap: word-wrap; min-height: 15px; }
+    if c.kind == 1: Lbl { text: c.text; min-height: c.label != "" ? 28px : 0px; }
+    if c.kind == 2: Btn { t: c.text; st: c.style; sz: c.size; ico: c.icon; ico-s: c.ico; off: c.off; tip: c.tip; clicked => { U.act(c.id, ""); } }
+    if c.kind == 3: Inp { num: true; v: c.text; rev: c.index; off: c.off; tip: c.tip; step: c.step; lo: c.lo; hi: c.hi; live: c.on; mark: c.style; mid: c.size == 4; fs: c.size == 2 ? 11.5px : 12px; px: c.size == 2 ? 6px : 8px; height: c.size == 2 ? 23px : 28px; commit(v) => { if (c.on) { U.put(c.id, v); } else { U.act(c.id, v); } } }
+    if c.kind == 4: Inp { fam: c.style == 1 ? T.mono : ""; secret: c.style == 2; auto: c.style == 9; v: c.text; rev: c.index; ph: c.tip; off: c.off; live: c.on; commit(v) => { if (c.on) { U.put(c.id, v); } else { U.act(c.id, v); } } enter(v) => { U.act("enter", c.id); } }
+    if c.kind == 5: Sel { opts: c.opts; index: c.index; off: c.off; fs: c.size == 2 ? 11px : 12px; h: c.size == 2 ? 24px : 30px; pick(i) => { U.act(c.id, i); } }
+    if c.kind == 6: Seg { opts: c.opts; index: c.index; off: c.off; pick(i) => { U.act(c.id, i); } }
+    if c.kind == 7: Chk { height: c.label != "" ? 27px : c.text == "" ? 17px : 19px; t: c.text; on: c.on; off: c.off; tip: c.tip; fs: c.size == 2 ? 11.5px : c.size == 5 ? 13px : 12px; fg: c.style == 5 ? T.muted : T.text; toggled(b) => { U.act(c.id, b ? "1" : "0"); } }
+    if c.kind == 28: Switch { t: c.text; note: c.tip; on: c.on; toggled(b) => { U.act(c.id, b ? "1" : "0"); } }
+    if c.kind == 8: Rectangle { height: 20px; Range { x: 2px; y: 2px; width: parent.width; v: c.num; lo: c.lo; hi: c.hi; step: c.step; off: c.off; input(v) => { U.put("in." + c.id, v); } commit(v) => { U.act(c.id, v); } } }
+    if c.kind == 9: FontPick { tags: c.opts; t: c.text; off: c.off; clicked => { U.act(c.id, ""); } }
+    if c.kind == 10: Area { mono: c.style == 1; id: c.id; own-undo: c.id == "s.text"; v: c.text; ph: c.tip; ro: c.off; height: max(82px, c.num * 18.6px + 13px); edited(v) => { U.put(c.id, v); } }
+    if c.kind == 11: Rectangle {
+      background: T.panel-subtle; border-radius: 6px;
+      VerticalLayout { padding: 4px; padding-left: 8px; padding-right: 8px; Text { text: c.text; font-size: 11px; color: c.style == 3 ? T.danger : T.muted; wrap: char-wrap; } }
+    }
+    // style：0 灰小字 1 红字 2 居中粗字 5 更小灰字 6 弹窗正文 7 弹窗普通字 8 粗小字 9 绿字 10 灰字 11 大一点的红字 12 居中灰字 13 橙色小字 14 居中的普通字
+    if c.kind == 12: Text {
+      text: c.text; wrap: word-wrap;
+      font-size: c.style == 6 ? 13.5px : c.style == 7 || c.style == 14 ? 13px : c.style == 8 || (c.style >= 9 && c.style <= 12) ? 12px : c.style == 5 || c.style == 1 || c.style == 13 ? 11px : 11.5px;
+      font-weight: c.style == 2 || c.style == 8 ? 600 : 400;
+      line-height-factor: c.style == 2 || c.style == 8 ? 1 : c.style >= 6 ? 1.32 : 1.17;
+      horizontal-alignment: c.style == 2 || c.style == 12 || c.style == 14 ? center : left; vertical-alignment: center;
+      color: c.style == 1 || c.style == 11 ? T.danger : c.style == 9 ? T.ok : c.style == 13 ? T.warn : c.style == 10 || c.style == 12 ? T.muted : c.style == 2 || c.style >= 6 ? T.text : T.muted;
+    }
+    if c.kind == 13: Tile { t: c.text; i: c.icon; clicked => { U.act(c.id, ""); } }
+    if c.kind == 14: Layer { c: c; }
+    if c.kind == 15: SegMini { opts: c.opts; index: c.index; pick(i) => { U.act(c.id, i); } }
+    if c.kind == 16: FlexboxLayout { spacing: 4px; flex-wrap: wrap; for o[i] in c.opts: Chip { t: o; miss: c.flags[i]; clicked => { U.act(c.id, o); } } }
+    if c.kind == 17: FlexboxLayout {
+      spacing: 4px; flex-wrap: wrap;
+      for o[i] in c.opts: Rectangle {
+        height: 23px; border-radius: 6px; border-width: 1px; border-color: i == c.index ? T.accent-border : transparent;
+        background: i == c.index ? T.accent-soft : tta.has-hover ? T.field-hover : transparent;
+        tta := Tap { clicked => { U.act(c.id, i); } }
+        HorizontalLayout { padding-left: 9px; padding-right: 9px; Text { text: o; font-size: 11.5px; font-weight: i == c.index ? 600 : 400; color: i == c.index ? T.accent-text : T.muted; vertical-alignment: center; } }
+      }
+    }
+    if c.kind == 18: Rectangle {
+      background: T.panel; border-radius: 11px; border-width: 1px; border-color: T.line; drop-shadow-blur: 2px; drop-shadow-offset-y: 1px; drop-shadow-color: T.shadow-xs;
+      VerticalLayout {
+        padding: 9px; padding-left: 11px; padding-right: 11px; spacing: 3px; alignment: start;
+        Text { text: c.label; font-family: c.style == 1 ? T.mono : ""; font-size: c.style == 1 ? 11.5px : 13px; font-weight: 700; color: T.accent-text; wrap: word-wrap; }
+        Text { text: c.text; font-size: 12px; color: T.muted; wrap: word-wrap; }
+      }
+    }
+    if c.kind == 23: Board { h: c.num * 1px; black: c.style == 1; }
+    if c.kind == 24: HorizontalLayout { alignment: start; DropBtn { t: c.text; tip: c.tip; opts: c.opts; pick(i) => { U.act(c.id, i); } } }
+    if c.kind == 25: GridView { max-h: c.num * 1px; }
+    if c.kind == 26: FileRow { c: c; }
+    if c.kind == 27: HorizontalLayout {
+      spacing: 5px;
+      VerticalLayout { alignment: center; Rectangle { width: 10px; height: c.index == 1 && !T.dark ? 5px : 3px; border-radius: 1.5px; border-width: c.index == 1 && !T.dark ? 1px : 0px; border-color: T.muted; background: c.index == 0 ? #555555 : c.index == 1 ? #ffffff : c.index == 2 ? #00ffff : #21ff00; } }
+      Text { text: c.text; font-size: 11.5px; color: T.muted; vertical-alignment: center; }
+    }
+    if c.kind == 20: Tag { t: c.text; }
+    if c.kind == 21: Rectangle {
+      height: 7px; border-radius: 3.5px; background: T.field; border-width: 1px; border-color: T.line; clip: true;
+      Rectangle { x: 0; width: parent.width * c.num / 100; height: 100%; border-radius: 3.5px; background: T.accent; animate width { duration: 280ms; easing: ease-out; } }
+    }
+    if c.kind == 22: Rectangle {
+      background: T.panel-subtle; border-radius: 8px; border-width: 1px; border-color: T.line;
+      VerticalLayout {
+        padding: 7px; padding-left: 10px; padding-right: 10px; spacing: 2px;
+        Text { text: c.label; font-size: 10.5px; color: T.muted; overflow: elide; }
+        Text { text: c.text; font-size: 18px; font-weight: 700; color: c.style == 1 ? T.accent-text : T.text; overflow: elide; }
+      }
+    }
+  }
+}
+
+export component RowView inherits HorizontalLayout {
+  in property <FRow> r;
+  spacing: r.gap;
+  padding-top: r.pad;
+  for c in r.cells: CellView { c: c; }
+}
+
+export component CardView inherits Rectangle {
+  in property <FCard> d;
+  // 弹窗里的卡片，标题右边的按钮隔得宽一点
+  in property <bool> wide;
+  property <bool> boxed: d.kind != 1 && d.kind != 4;
+  vertical-stretch: 0;
+  background: boxed ? T.panel : transparent;
+  border-radius: 11px;
+  border-width: boxed ? 1px : 0px;
+  border-color: hv.has-hover ? T.line-strong.mix(T.line, 75%) : T.line;
+  drop-shadow-blur: boxed ? 2px : 0px; drop-shadow-offset-y: boxed ? 1px : 0px; drop-shadow-color: boxed ? T.shadow-xs : transparent;
+  hv := TouchArea { enabled: boxed; mouse-cursor: default; pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.blur(); } } }
+  VerticalLayout {
+    padding: boxed ? 11px : 0px; padding-left: boxed ? 12px : 0px; padding-right: boxed ? 12px : 0px;
+    spacing: 7px;
+    if d.title != "": HorizontalLayout {
+      spacing: 6px; padding-bottom: d.kind >= 2 ? 1px : 0px;
+      if d.has-icon: VerticalLayout { alignment: center; Ico { source: d.icon; c: T.accent-text; } }
+      Text { text: d.title; font-size: 12.5px; font-weight: 600; color: T.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; min-height: 16px; }
+      HorizontalLayout { spacing: wide ? 6px : 4px; horizontal-stretch: 0; for c in d.head: CellView { c: c; } }
+    }
+    if d.kind < 2: VerticalLayout { spacing: 7px; for r in d.rows: RowView { r: r; } }
+    if d.kind == 4: Rectangle {
+      height: 248px; border-radius: 9px; border-width: 1px; border-color: T.line; background: T.field;
+      fs := Scroll {
+        x: 4px; y: 4px; width: parent.width - 6px; height: parent.height - 8px; ch: fl.preferred-height;
+        fl := VerticalLayout { x: 0; y: 0; width: fs.width - 2px - fs.sbw; height: self.preferred-height; alignment: start; for r in d.rows: RowView { r: r; } }
+      }
+    }
+    if d.kind == 2 || d.kind == 3: sc := Scroll {
+      height: min(inner.preferred-height, 156px); ch: inner.preferred-height;
+      inner := VerticalLayout {
+        x: 0; y: 0; width: sc.width - sc.sbw; height: self.preferred-height; spacing: 3px; alignment: start;
+        for r in d.rows: RowView { r: r; }
+      }
+    }
+  }
+}

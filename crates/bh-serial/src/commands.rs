@@ -1,9 +1,10 @@
 //! 各固件方言的串口指令拼装规则。
 //!
-//! Grbl/Marlin 指令按字段直接拼接，EBB 指令以 `,` 分隔；
-//! 浮点参数统一使用 [`java_float`] 格式化（例如 `5.0`），整数参数按十进制输出。
+//! 原实现里拼指令用的是 `a(Object...)`：Grbl/Marlin 版本是直接 `StringBuffer.append` 串起来，
+//! EBB 版本是用 `,` 连接。数字是 `float` 的地方一律经过 [`g_float`]（`5.0` 而不是 `5`），
+//! 是 `int` 的地方直接十进制。
 
-use crate::javafmt::{java_float, java_len, java_parse_float, java_parse_int, java_round, java_split};
+use crate::javafmt::{g_float, java_parse_float, java_parse_int, java_round, java_split};
 use crate::settings::{AppSettings, EbbSettings, GrblPenType, GrblSettings, MarlinPenType, MarlinSettings};
 
 /// Grbl。
@@ -40,7 +41,7 @@ pub mod grbl {
             }
             GrblPenType::Stepper => {
                 let z = if up { s.z_off } else { s.z_on };
-                format!("G1G90 Z{}F{}", java_float(z), s.z_speed)
+                format!("G1G90 Z{}F{}", g_float(z), s.z_speed)
             }
             GrblPenType::ServoBachin => {
                 format!("M3S{}", if up { s.pen_up_pos } else { s.pen_down_pos })
@@ -57,8 +58,8 @@ pub mod grbl {
     pub fn set_zero(app: &AppSettings) -> String {
         format!(
             "G10 P0 L20 X{}Y{}Z0",
-            java_float(app.offset_x),
-            java_float(app.offset_y)
+            g_float(app.offset_x),
+            g_float(app.offset_y)
         )
     }
 
@@ -75,10 +76,10 @@ pub mod grbl {
         format!(
             "{}G21G91X{}Y{}Z{}F{}",
             if jog_mode { "$J=" } else { "" },
-            java_float(x),
-            java_float(y),
-            java_float(z),
-            java_float(f)
+            g_float(x),
+            g_float(y),
+            g_float(z),
+            g_float(f)
         )
     }
 
@@ -140,8 +141,8 @@ pub mod marlin {
             MarlinPenType::Servo => {
                 format!("M280P0S{}", if up { s.pen_up_pos } else { s.pen_down_pos })
             }
-            MarlinPenType::Stepper => format!("G1G90 Z{}F{}", java_float(mm), s.z_speed),
-            MarlinPenType::EStepper => format!("G1G90 E{}F{}", java_float(mm), s.z_speed),
+            MarlinPenType::Stepper => format!("G1G90 Z{}F{}", g_float(mm), s.z_speed),
+            MarlinPenType::EStepper => format!("G1G90 E{}F{}", g_float(mm), s.z_speed),
             MarlinPenType::Fan => {
                 if up {
                     "M107".to_string()
@@ -159,18 +160,19 @@ pub mod marlin {
 
     /// 点动第二行，`a(float...)`：`G0 X{x}Y{y}F{f}`（Z 被忽略；前面先发一行 `G91` 不刷新）。
     pub fn jog(x: f32, y: f32, f: f32) -> String {
-        format!("G0 X{}Y{}F{}", java_float(x), java_float(y), java_float(f))
+        format!("G0 X{}Y{}F{}", g_float(x), g_float(y), g_float(f))
     }
 
     /// 设原点，`c()`：`G92X{offsetX}Y{offsetY}Z0`。
     pub fn set_zero(app: &AppSettings) -> String {
-        format!("G92X{}Y{}Z0", java_float(app.offset_x), java_float(app.offset_y))
+        format!("G92X{}Y{}Z0", g_float(app.offset_x), g_float(app.offset_y))
     }
 
     /// 带行号和校验和的行，`b(String, int)`：`N{n} {cmd}*{各字符异或}`。
     pub fn with_checksum(cmd: &str, n: i32) -> String {
         let s = format!("N{n} {cmd}");
-        let cs = s.encode_utf16().fold(0u32, |acc, c| acc ^ c as u32);
+        // 固件按收到的字节算（UTF-8），不按原实现的 UTF-16 字符：ASCII 两种一样，带中文的行以前永远校验不过、一直重发
+        let cs = s.bytes().fold(0u32, |acc, c| acc ^ u32::from(c));
         format!("{s}*{cs}")
     }
 }
@@ -215,7 +217,9 @@ pub mod ebb {
 
     /// 抬/落笔，`b(boolean)`：`SP,{1|0},{(int)(toolOnDelay*1000)}`（抬落都用 toolOnDelay）。
     pub fn pen(app: &AppSettings, up: bool) -> String {
-        format!("SP,{},{}", if up { 1 } else { 0 }, (app.tool_on_delay * 1000.0) as i32)
+        // 固件的延时参数是 0～65535 毫秒，超出或负数整行被拒、笔不动
+        let ms = (app.tool_on_delay * 1000.0).clamp(0.0, 65_535.0) as i32;
+        format!("SP,{},{ms}", if up { 1 } else { 0 })
     }
 
     /// 走直线，静态 `a(float,float,float,int,float[],int[])`：`XM,{毫秒},{dx步},{dy步}`。
@@ -231,7 +235,7 @@ pub mod ebb {
         dy: f32,
         speed: f32,
         mode: i32,
-        err: Option<&mut [f32; 2]>,
+        mut err: Option<&mut [f32; 2]>,
         out: Option<&mut [i32; 2]>,
     ) -> String {
         let steps = mm_to_steps.max(1) as f32;
@@ -252,7 +256,7 @@ pub mod ebb {
         fy = fy.clamp(-1.0e9, 1.0e9);
         let mut ix = fx as i32;
         let mut iy = fy as i32;
-        if let Some(e) = err {
+        if let Some(e) = err.as_deref_mut() {
             if !e[0].is_finite() {
                 e[0] = 0.0;
             }
@@ -272,13 +276,26 @@ pub mod ebb {
                 e[1] -= k as f32;
             }
         }
+        // 固件一段最多 ±16777215 步，超出整行被拒（后面每一段都错位）；
+        // 超出的部分记回零头，下一段补上
+        const MAX_STEPS: i32 = 16_777_215;
+        let (cx, cy) = (ix.clamp(-MAX_STEPS, MAX_STEPS), iy.clamp(-MAX_STEPS, MAX_STEPS));
+        if let Some(e) = err {
+            e[0] += (ix - cx) as f32;
+            e[1] += (iy - cy) as f32;
+        }
+        let (ix, iy) = (cx, cy);
         if let Some(o) = out {
             o[0] = ix;
             o[1] = iy;
         }
         let longest = ix.unsigned_abs().max(iy.unsigned_abs());
         let ms = java_round(longest as f32 / v * 1000.0) as f32;
-        let ms = (1.0f32.max(ms) as i32).min(16_777_215);
+        // XM 是混合轴：两个电机分别走 A+B、A−B 步，斜着走时单个电机最多 |A|+|B| 步。
+        // 只按较长的一边算时长，斜线会超过固件每秒 25000 步的上限，这一段被固件拒掉、后面整页错位。至少给够这么多毫秒
+        let motor = ix.unsigned_abs() as u64 + iy.unsigned_abs() as u64;
+        let least = motor.div_ceil(25) as f32;
+        let ms = (1.0f32.max(ms).max(least) as i32).min(16_777_215);
         format!("XM,{ms},{ix},{iy}")
     }
 
@@ -315,9 +332,10 @@ pub mod ebb {
     }
 }
 
-/// 一行要占用多少窗口字节：（加的是 `\n`）。
+/// 一行要占用多少窗口字节：串口上实际发的 UTF-8 字节数 + 1（加的是 `\n`）。
+/// （原实现用 `String.length()` 数 UTF-16，中文少算一半多，固件接收缓冲会溢出；ASCII 两种一样。）
 pub fn window_cost(line: &str) -> i32 {
-    java_len(line) as i32 + 1
+    i32::try_from(line.len()).unwrap_or(i32::MAX - 1) + 1
 }
 
 #[cfg(test)]
@@ -410,10 +428,13 @@ mod tests {
         assert_eq!(ebb::pen(&app, false), "SP,0,200");
         // 10mm × 100 步/mm = 1000 步；速度 10000mm/min → 16666.666 步/s；1000/16666.666*1000 = 60ms
         assert_eq!(ebb::xm(100, 10.0, 0.0, 10000.0, 0, None, None), "XM,60,1000,0");
-        // 速度封顶 25000 步/s：60000mm/min → 100000 步/s → 25000；1000 步 → 40ms
-        assert_eq!(ebb::xm(100, 10.0, -5.0, 60000.0, 0, None, None), "XM,40,1000,-500");
+        // 速度封顶 25000 步/s：60000mm/min → 100000 步/s → 25000；较长一边 1000 步 → 40ms，
+        // 但混合轴斜着走一个电机要走 1000+500 步，至少 60ms 才不超过每秒 25000 步
+        assert_eq!(ebb::xm(100, 10.0, -5.0, 60000.0, 0, None, None), "XM,60,1000,-500");
+        assert_eq!(ebb::xm(100, 10.0, 0.0, 60000.0, 0, None, None), "XM,40,1000,0");
         // mode 1：已经是步数
-        assert_eq!(ebb::xm(100, -300.0, 200.0, 10000.0, 1, None, None), "XM,18,-300,200");
+        // （按较长一边是 18ms；一个电机走 300+200 步，至少 20ms）
+        assert_eq!(ebb::xm(100, -300.0, 200.0, 10000.0, 1, None, None), "XM,20,-300,200");
         // 0 步：0/v=0 → round 0 → 至少 1
         assert_eq!(ebb::xm(100, 0.0, 0.0, 10000.0, 1, None, None), "XM,1,0,0");
         // 零头累计：0.005mm ×100 = 0.5 步，两次凑满 1 步

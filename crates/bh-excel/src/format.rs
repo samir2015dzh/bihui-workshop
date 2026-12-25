@@ -1,12 +1,10 @@
-//! 数值单元格转文字，逐条（以及它用到的 POI `DateUtil`、`NumberToTextConverter`，
-//! JDK 的 `DecimalFormat`、`SimpleDateFormat`、`Float.toString`）。
+//! 单元格转文字。原实现是（POI 加 JDK 的 `DecimalFormat`、`SimpleDateFormat`）；
+//! 「常规」格式还按它的口径来，其余格式按 Excel 显示的写（[`crate::numfmt`]），和原实现不同的在对照测试里登记。
 //!
-//! 只实现 标准 那段代码实际会走到的部分：
-//! - 「常规」格式：取单元格的文字形式（XSSF 是 `<v>` 原文，HSSF 是 `NumberToTextConverter`），转 float，整数就输出整数，
-//!   否则 `Float.toString`；`\+0;\-0;0` 这种带正负号的格式同样处理。
-//! - 几种写死的日期格式，以及按格式串改写成 `SimpleDateFormat` 的通用日期格式。
-//! - `0\+0.00`、`#\+#.#` 这类带加号的格式，`#\ ?/?` 分数，以及能抽出 `[$ ￥#,]*0[.0]*%*` 的格式（`DecimalFormat`）。
-//! - 其余回落成单元格的文字形式。
+//! - 「常规」格式：取单元格的文字形式（XSSF 是 `<v>` 原文，HSSF 是 `NumberToTextConverter`），15 位有效数字以内；
+//!   `\+0;\-0;0` 这种带正负号的格式同样处理。
+//! - `#\ ?/?` 分数在这里算。
+//! - 日期、时间、小数、货币、科学计数……交给 [`crate::numfmt`]；它不管的回落成单元格的文字形式。
 
 use std::sync::OnceLock;
 
@@ -305,11 +303,12 @@ pub fn number_to_text(v: f64) -> String {
     sb
 }
 
-/// （去首尾空白；认不出返回 None，对应 NumberFormatException）。
-fn parse_float(s: &str) -> Option<f32> {
+/// 原实现 `Double.parseDouble`（去首尾空白；认不出返回 None，对应 NumberFormatException）。
+/// 原实现用 `Float.parseFloat`：f32 只有 7 位有效数字，9 位以上的整数（手机号、身份证前段、订单号）悄悄变了。
+fn parse_double(s: &str) -> Option<f64> {
     let t = s.trim_matches(|c: char| c <= ' ');
     let t = t.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(t);
-    t.parse::<f32>().ok().filter(|_| !t.is_empty() && !t.eq_ignore_ascii_case("inf") && !t.eq_ignore_ascii_case("infinity") || t == "Infinity")
+    t.parse::<f64>().ok().filter(|_| !t.is_empty() && !t.eq_ignore_ascii_case("inf") && !t.eq_ignore_ascii_case("infinity") || t == "Infinity")
 }
 
 /// floor(x + 0.5)（.5 一律往正方向），超出范围饱和。之后 `(int)` 强转按位截断，调用处用 `as i32`。
@@ -321,178 +320,13 @@ fn java_round_long(x: f64) -> i64 {
     if x < 0.0 && r - x == -0.5 { (r + 1.0) as i64 } else { r as i64 }
 }
 
-/// 整数就输出整数，否则 `Float.toString`。
-fn int_or_float(v: f32) -> String {
-    let i = v as i32;
-    if i as f32 == v {
-        i.to_string()
-    } else {
-        java_float(v)
+/// 「常规」格式的数字：整数原样输出，否则按 Excel 的 15 位有效数字（和 [`number_to_text`] 一致）。
+/// 原实现转成 f32 再 `Float.toString`：123456789 → "123456792"，13812345678 → "1.3812345E10"。
+fn general_number(v: f64) -> String {
+    if !v.is_finite() {
+        return java_float(v as f32);
     }
-}
-
-// ---------------------------------------------------------------- DecimalFormat
-
-/// |x| 的最短往返十进制展开 (整数, 小数)（JDK DecimalFormat 用的是 `FloatingDecimal` 给的这些数字，不是精确值）。
-fn shortest_decimal(x: f64) -> (String, String) {
-    if !x.is_finite() {
-        return ("0".into(), String::new());
-    }
-    let sci = format!("{:e}", x.abs());
-    let Some((mant, exp_str)) = sci.split_once('e') else {
-        return ("0".into(), String::new());
-    };
-    let Ok(exp) = exp_str.parse::<i64>() else {
-        return ("0".into(), String::new());
-    };
-    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.bytes().all(|b| b == b'0') {
-        return ("0".into(), String::new());
-    }
-    let point = exp + 1; // 小数点在第 point 个数字之后
-    let (int, frac) = if point <= 0 {
-        ("0".to_string(), format!("{}{digits}", "0".repeat((-point) as usize)))
-    } else if point as usize >= digits.len() {
-        (format!("{digits}{}", "0".repeat(point as usize - digits.len())), String::new())
-    } else {
-        (digits[..point as usize].to_string(), digits[point as usize..].to_string())
-    };
-    (int, frac.trim_end_matches('0').to_string())
-}
-
-/// 比较两个非负十进制数 (整数, 小数)。
-fn cmp_decimal(a: &(String, String), b: &(String, String)) -> std::cmp::Ordering {
-    let ai = a.0.trim_start_matches('0');
-    let bi = b.0.trim_start_matches('0');
-    ai.len().cmp(&bi.len()).then_with(|| ai.cmp(bi)).then_with(|| {
-        let n = a.1.len().max(b.1.len());
-        format!("{:0<n$}", a.1).cmp(&format!("{:0<n$}", b.1))
-    })
-}
-
-/// JDK `DigitList.set(double, maximumFractionDigits)` + HALF_EVEN：数字取最短表示，正好卡在 5 上时按精确值判断
-/// （精确值比最短表示小就舍、大就入、相等才看奇偶）。返回 (整数, 正好 keep 位小数)。
-fn java_digits_round(x: f64, keep: usize) -> (String, String) {
-    let short = shortest_decimal(x);
-    let (int, frac) = (&short.0, &short.1);
-    if frac.len() <= keep {
-        return (int.clone(), format!("{frac:0<keep$}"));
-    }
-    let kept = &frac[..keep];
-    let rest = &frac[keep..];
-    let up = match rest.as_bytes()[0] {
-        b'6'..=b'9' => true,
-        b'0'..=b'4' => false,
-        _ if rest.len() > 1 => true,
-        _ => match cmp_decimal(&exact_decimal(x), &short) {
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => {
-                let last = if keep > 0 { kept.as_bytes()[keep - 1] } else { *int.as_bytes().last().unwrap() };
-                (last - b'0') % 2 == 1
-            }
-        },
-    };
-    if !up {
-        return (int.clone(), kept.to_string());
-    }
-    let joined = inc_digits(&format!("{int}{kept}"));
-    let split = joined.len() - keep;
-    (joined[..split].to_string(), joined[split..].to_string())
-}
-
-/// 常用子集：前缀 / 数字部分（`0 # , .`）/ 后缀（可含 `%`），
-/// HALF_EVEN 按 double 的精确值舍入，负数（含舍成 0 的负数）带 `-`。不认识的格式返回 None。
-pub fn decimal_format(pattern: &str, v: f64) -> Option<String> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let is_num = |c: char| matches!(c, '0' | '#' | ',' | '.');
-    let start = chars.iter().position(|&c| is_num(c))?;
-    let end = chars.iter().rposition(|&c| is_num(c))? + 1;
-    let prefix: String = chars[..start].iter().collect();
-    let suffix: String = chars[end..].iter().collect();
-    let body: String = chars[start..end].iter().collect();
-    if prefix.contains(['\'', ';']) || suffix.contains(['\'', ';']) || body.contains(['\'', ';']) {
-        return None;
-    }
-    let (ip, fp) = match body.split_once('.') {
-        Some((a, b)) => (a.to_string(), b.to_string()),
-        None => (body.clone(), String::new()),
-    };
-    if fp.contains([',', '.']) {
-        return None;
-    }
-    let grouping = ip.rfind(',').map(|p| ip[p + 1..].chars().filter(|c| matches!(c, '0' | '#')).count()).filter(|&g| g > 0);
-    // 最少/最多位数：照 JDK DecimalFormat.applyPattern 的算法（没有 0 的 "#.#" 会强制一位整数）
-    let digits: Vec<char> = body.chars().filter(|c| matches!(c, '0' | '#')).collect();
-    let mut left = digits.iter().take_while(|&&c| c == '#').count() as i32;
-    let mut zeros = digits.iter().filter(|&&c| c == '0').count() as i32;
-    let mut right = digits.len() as i32 - left - zeros;
-    let decimal_pos = body.find('.').map(|p| body[..p].chars().filter(|c| matches!(c, '0' | '#')).count() as i32);
-    if let Some(dp) = decimal_pos {
-        if zeros == 0 && left > 0 {
-            let n = dp.max(1);
-            right = left - n;
-            left = n - 1;
-            zeros = 1;
-        }
-    }
-    let total = left + zeros + right;
-    let min_int = (decimal_pos.unwrap_or(total) - left).max(0) as usize;
-    let max_frac = decimal_pos.map_or(0, |dp| total - dp).max(0) as usize;
-    let min_frac = decimal_pos.map_or(0, |dp| left + zeros - dp).max(0) as usize;
-    let percent = suffix.contains('%') || prefix.contains('%');
-    let neg = v < 0.0 || (v == 0.0 && v.is_sign_negative());
-    let mut x = v;
-    if x.is_finite() && percent {
-        x *= 100.0;
-    }
-    if !x.is_finite() {
-        return Some(if x.is_nan() {
-            "\u{FFFD}".into()
-        } else {
-            format!("{}{prefix}∞{suffix}", if neg { "-" } else { "" })
-        });
-    }
-    let (mut int, frac) = java_digits_round(x, max_frac);
-    let frac = {
-        let mut f = frac;
-        while f.len() > min_frac && f.ends_with('0') {
-            f.pop();
-        }
-        f
-    };
-    if int == "0" {
-        int.clear();
-    }
-    let int = if int.len() < min_int { format!("{}{int}", "0".repeat(min_int - int.len())) } else { int };
-    let int = match grouping {
-        Some(g) if !int.is_empty() => {
-            let b = int.as_bytes();
-            let mut s = String::new();
-            for (i, &c) in b.iter().enumerate() {
-                if i > 0 && (b.len() - i) % g == 0 {
-                    s.push(',');
-                }
-                s.push(c as char);
-            }
-            s
-        }
-        _ => int,
-    };
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    out.push_str(&prefix);
-    out.push_str(&int);
-    if !frac.is_empty() {
-        out.push('.');
-        out.push_str(&frac);
-    } else if int.is_empty() {
-        out.push('0');
-    }
-    out.push_str(&suffix);
-    Some(out)
+    number_to_text(v)
 }
 
 // ---------------------------------------------------------------- 日期
@@ -542,166 +376,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// （默认区域 zh_CN）的常用子集。
-/// 不认识的字母返回 None。
-pub fn simple_date_format(pattern: &str, t: DateParts) -> Option<String> {
-    let (y, mo, d, h, mi, s, ms, wd) = t;
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    let pad = |v: i64, n: usize| format!("{v:0n$}");
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' {
-            // 引号里的原样输出；'' 是一个引号
-            if chars.get(i + 1) == Some(&'\'') {
-                out.push('\'');
-                i += 2;
-                continue;
-            }
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if chars.get(i + 1) == Some(&'\'') {
-                        out.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                out.push(chars[i]);
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if !c.is_ascii_alphabetic() {
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        let mut n = 1;
-        while chars.get(i + n) == Some(&c) {
-            n += 1;
-        }
-        i += n;
-        let week = ["日", "一", "二", "三", "四", "五", "六"][wd as usize];
-        match c {
-            'y' => out.push_str(&if n == 2 { pad(y.rem_euclid(100), 2) } else { pad(y, n) }),
-            'M' | 'L' => {
-                if n >= 4 {
-                    out.push_str(["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"][mo as usize - 1]);
-                } else if n == 3 {
-                    out.push_str(&format!("{mo}月"));
-                } else {
-                    out.push_str(&pad(mo as i64, n));
-                }
-            }
-            'd' => out.push_str(&pad(d as i64, n)),
-            'H' => out.push_str(&pad(h as i64, n)),
-            'k' => out.push_str(&pad(if h == 0 { 24 } else { h } as i64, n)),
-            'K' => out.push_str(&pad((h % 12) as i64, n)),
-            'h' => out.push_str(&pad(if h % 12 == 0 { 12 } else { h % 12 } as i64, n)),
-            'm' => out.push_str(&pad(mi as i64, n)),
-            's' => out.push_str(&pad(s as i64, n)),
-            'S' => out.push_str(&pad(ms as i64, n)),
-            'a' => out.push_str(if h < 12 { "上午" } else { "下午" }),
-            'E' => out.push_str(&if n >= 4 { format!("星期{week}") } else { format!("周{week}") }),
-            'G' => out.push_str("公元"),
-            'u' => out.push_str(&pad(if wd == 0 { 7 } else { wd } as i64, n)),
-            'D' => {
-                let doy = days_from_civil(y, mo, d) - days_from_civil(y, 1, 1) + 1;
-                out.push_str(&pad(doy, n));
-            }
-            'z' => out.push_str("CST"),
-            'Z' => out.push_str("+0800"),
-            'X' => out.push_str("+08"),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-/// （SimpleDateFormat 抛异常时的兜底）：`EEE MMM dd HH:mm:ss zzz yyyy`，英文，时区按中国标准时间。
-fn date_to_string(t: DateParts) -> String {
-    let (y, mo, d, h, mi, s, _, wd) = t;
-    let w = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][wd as usize];
-    let m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][mo as usize - 1];
-    format!("{w} {m} {d:02} {h:02}:{mi:02}:{s:02} CST {y}")
-}
-
 fn re(s: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     s.get_or_init(|| Regex::new(pat).unwrap())
-}
-
-/// POI `DateUtil.isADateFormat(int, String)`。
-pub fn is_a_date_format(index: i16, fmt: &str) -> bool {
-    if matches!(index, 14..=22 | 45..=47) {
-        return true;
-    }
-    if fmt.is_empty() {
-        return false;
-    }
-    let cs: Vec<char> = fmt.chars().collect();
-    let mut sb = String::new();
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if i < cs.len() - 1 {
-            let nc = cs[i + 1];
-            if c != '\\' {
-                if c == ';' && nc == '@' {
-                    i += 1;
-                } else {
-                    sb.push(c);
-                }
-            } else if !matches!(nc, ' ' | ',' | '-' | '.' | '\\') {
-                sb.push(c);
-            }
-        } else {
-            sb.push(c);
-        }
-        i += 1;
-    }
-    static P1: OnceLock<Regex> = OnceLock::new();
-    static P2: OnceLock<Regex> = OnceLock::new();
-    static P3A: OnceLock<Regex> = OnceLock::new();
-    static P3B: OnceLock<Regex> = OnceLock::new();
-    static P4: OnceLock<Regex> = OnceLock::new();
-    static P5: OnceLock<Regex> = OnceLock::new();
-    if re(&P4, r"^\[([hH]+|[mM]+|[sS]+)\]$").is_match(&sb) {
-        return true;
-    }
-    let fs = re(&P5, r"^\[DBNum(1|2|3)\]").replace_all(&sb, "").into_owned();
-    let fs = re(&P1, r"^\[\$\-.*?\]").replace_all(&fs, "").into_owned();
-    let mut fs = re(&P2, r"^\[[a-zA-Z]+\]").replace_all(&fs, "").into_owned();
-    if let Some(sep) = fs.find(';') {
-        if sep > 0 && sep < fs.len() - 1 {
-            fs.truncate(sep);
-        }
-    }
-    if !re(&P3A, r"[yYmMdDhHsS]").is_match(&fs) {
-        return false;
-    }
-    re(&P3B, r#"^[\[\]yYmMdDhHsS\-T/年月日,. :"\\]+0*[ampAMP/]*$"#).is_match(&fs)
-}
-
-/// 通用日期格式改写成 SimpleDateFormat。
-fn generic_date(fmt: &str, t: DateParts) -> String {
-    static BR: OnceLock<Regex> = OnceLock::new();
-    let p = fmt.replace(";@", "");
-    let p = re(&BR, r"\[.*?\]").replace_all(&p, "").into_owned();
-    let p = p.replace('m', "M").replace('"', "").replace("AM/PM", "a").replace("上午/下午", "a");
-    match simple_date_format(&p, t) {
-        Some(s) => {
-            if fmt.contains("上午/下午") {
-                s.replace("PM", "下午").replace("AM", "上午")
-            } else {
-                s
-            }
-        }
-        None => date_to_string(t),
-    }
 }
 
 // ---------------------------------------------------------------- h.a(Cell)
@@ -753,10 +429,20 @@ fn numeric(cell: &Cell) -> Option<f64> {
 }
 
 #[allow(clippy::result_unit_err)]
-/// 。返回 Err 表示 标准 这里会抛异常（导入器对公式单元格会改用富文本字符串兜底）。
+/// 返回 Err 表示这里会抛异常（导入器对公式单元格会改用富文本字符串兜底）。
 pub fn format_cell(kind: Kind, date1904: bool, cell: &Cell) -> Result<String, ()> {
-    let fmt = cell.style.format.as_str();
+    if let Value::Formula { cached, .. } = &cell.value {
+        // 公式算出来的是文字（学号 `007`、身份证号）：原样写。原实现又当成数解析一遍，变成 `7`、丢掉后几位
+        if let Value::Text(s) = &**cached {
+            return Ok(s.clone());
+        }
+    }
     let fidx = cell.style.format_index;
+    let mut fmt = cell.style.format.as_str();
+    if fmt.is_empty() || fmt.starts_with("reserved-") {
+        // 文件里只写了序号的中文日期格式（27～36、50～58）
+        fmt = crate::numfmt::builtin_zh(fidx).unwrap_or(fmt);
+    }
     if fmt.is_empty() {
         // 模型里空串 = POI getDataFormatString() 返回 null：标准 直接返回单元格文字
         return Ok(cell_text(kind, cell).unwrap_or_default());
@@ -766,7 +452,7 @@ pub fn format_cell(kind: Kind, date1904: bool, cell: &Cell) -> Result<String, ()
         let fmt2 = if fmt == "\\+0;\\-0;0" { fmt.replace('0', "General") } else { fmt.to_string() };
         // 找 ((\\\+)*(\\\-)*General)
         let mut last_group: Option<String> = None;
-        let mut last_val = 0.0f32;
+        let mut last_val = 0.0f64;
         let b: Vec<char> = fmt2.chars().collect();
         let mut i = 0;
         while i < b.len() {
@@ -781,7 +467,7 @@ pub fn format_cell(kind: Kind, date1904: bool, cell: &Cell) -> Result<String, ()
             if rest.starts_with("General") {
                 let group: String = b[i..j + 7].iter().collect();
                 i = j + 7;
-                if let Some(f) = parse_float(&s) {
+                if let Some(f) = parse_double(&s) {
                     if f == 0.0 {
                         return Ok("0".into());
                     }
@@ -790,7 +476,7 @@ pub fn format_cell(kind: Kind, date1904: bool, cell: &Cell) -> Result<String, ()
                     if f > 0.0 {
                         let idx = group.find("General").unwrap();
                         let pfx: String = group[..idx].chars().next_back().into_iter().collect();
-                        return Ok(format!("{pfx}{}", int_or_float(f)));
+                        return Ok(format!("{pfx}{}", general_number(f)));
                     }
                 }
                 continue;
@@ -800,7 +486,7 @@ pub fn format_cell(kind: Kind, date1904: bool, cell: &Cell) -> Result<String, ()
         if let Some(g) = last_group {
             let idx = g.find("General").unwrap();
             let pfx: String = g[..idx].chars().next_back().into_iter().collect();
-            return Ok(format!("{pfx}{}", int_or_float(last_val)));
+            return Ok(format!("{pfx}{}", general_number(last_val)));
         }
         // 小数点后连续 5 个 0 就截掉（中途遇到非数字就放弃）
         if let Some(dot) = s.find('.') {
@@ -822,111 +508,53 @@ pub fn format_cell(kind: Kind, date1904: bool, cell: &Cell) -> Result<String, ()
         return Ok(s);
     }
     let x = numeric(cell).ok_or(())?;
-    let date = || excel_date(x, date1904).ok_or(());
-    if fmt == "reserved-0x1F" {
-        return simple_date_format("yyyy年MM月dd日", date()?).ok_or(());
-    }
-    if fmt == "上午/下午h\"时\"mm\"分\";@" {
-        return simple_date_format("ah时mm分", date()?).ok_or(());
-    }
-    if x > -4.9e-324 && is_a_date_format(fidx, fmt) {
-        let t = date()?;
-        let fixed = if fmt == "mm/dd/yy" {
-            Some("MM-dd-yy")
-        } else if fmt.contains("yyyy/mm/dd") || fmt == "m/d/yy" {
-            Some("yyyy-MM-dd")
-        } else if fmt == "h:mm:ss;@" {
-            Some("H:mm:ss")
-        } else if fmt == "h:mm;@" || fmt == "h:mm" {
-            Some("H:mm")
-        } else if fmt.contains("hh:mm") {
-            Some("HH:mm")
-        } else if fmt.contains("yyyy\\.m\\.d") {
-            Some("yyyy.M.d")
-        } else if fmt == "yyyy/m/d\\ h:mm;@" {
-            Some("yyyy/m/d H:mm")
-        } else {
-            None
-        };
-        return Ok(match fixed {
-            Some(p) => simple_date_format(p, t).unwrap_or_else(|| date_to_string(t)),
-            None => generic_date(fmt, t),
-        });
-    }
-    static PLUS0: OnceLock<Regex> = OnceLock::new();
-    static PLUSH: OnceLock<Regex> = OnceLock::new();
+    let raw = || Ok(cell_text(kind, cell).unwrap_or_default());
     static FRAC: OnceLock<Regex> = OnceLock::new();
-    static DEC: OnceLock<Regex> = OnceLock::new();
-    if let Some(m) = re(&PLUS0, r"(.*?)(0+)\\\+([0.]+)").captures(fmt) {
-        let p = format!("{}{},{}", &m[1], &m[2], &m[3]);
-        if let Some(s) = decimal_format(&p, x) {
-            if let Some(pos) = s.rfind(',') {
-                let mut s2 = s.clone();
-                s2.replace_range(pos..pos + 1, "+");
-                return Ok(s2.replace(['\\', ','], ""));
-            }
-        }
-    }
-    if let Some(m) = re(&PLUSH, r"(.*?)(#+)\\\+(#+\.*#+)").captures(fmt) {
-        if let Some(mut s) = decimal_format(&format!("{},{}", &m[2], &m[3]), x) {
-            match s.rfind(',') {
-                None => s = format!("+{s}"),
-                Some(pos) => s.replace_range(pos..pos + 1, "+"),
-            }
-            return Ok(format!("{}{}", &m[1], s).replace('\\', "").replace(',', ""));
-        }
-    }
-    if let Some(m) = re(&FRAC, r"#\\ [?]+/([0-9?]*)").captures(fmt) {
-        if !x.is_finite() {
-            return Ok(cell_text(kind, cell).unwrap_or_default());
+    if let Some(m) = re(&FRAC, r"#\\? [?]+/([0-9]+|[?]+)").captures(fmt) {
+        // 大到没有小数部分的数写不成分数，原样写
+        if !x.is_finite() || x.abs() >= 1e15 {
+            return raw();
         }
         let den = m[1].to_string();
-        let whole = x as i32;
-        let fpart = x - whole as f64;
-        let mut out = String::new();
-        if matches!(den.as_str(), "2" | "4" | "8" | "10" | "16" | "100") {
-            let n: i32 = den.parse().unwrap();
-            if whole > 0 {
-                out.push_str(&format!("{whole} "));
+        // 先按绝对值算，最后补负号：原实现直接对负数取整，-2.5 的整数部分 -2 因为「> 0 才输出」被丢掉
+        let neg = x < 0.0;
+        let ax = x.abs();
+        let whole = ax as i64;
+        let fpart = ax - whole as f64;
+        // 分母：写死的就用它；写问号的在那么多位数里挑最接近的，一样近取小的
+        let den = match den.parse::<i32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                let limit = 10i32.pow(den.len().clamp(1, 3) as u32);
+                let off = |k: i32| (fpart - (fpart * k as f64).round() / k as f64).abs();
+                (1..limit).reduce(|a, k| if off(k) < off(a) - 1e-12 { k } else { a }).unwrap_or(1)
             }
-            let num = java_round_long(fpart * n as f64) as i32;
-            if num == 0 && whole == 0 {
-                out.push('0');
-            } else {
-                out.push_str(&format!("{num}/{den}"));
-            }
-        } else if matches!(den.as_str(), "?" | "??" | "???") {
-            if whole > 0 {
-                out.push_str(&format!("{whole} "));
-            }
-            let mut best = 1i32;
-            let mut best_err = f64::MAX;
-            let limit = 10f64.powi(den.len() as i32);
-            let mut k = 1i32;
-            while (k as f64) < limit {
-                let e = k as f64 * fpart - ((k as f64 * fpart) as i32) as f64;
-                if e < best_err {
-                    best_err = e;
-                    best = k;
-                }
-                k += 1;
-            }
-            let num = java_round_long(fpart * best as f64) as i32;
-            if num == 0 && whole == 0 {
-                out.push('0');
-            } else {
-                out.push_str(&format!("{num}/{best}"));
-            }
+        };
+        let num = java_round_long(fpart * den as f64) as i32;
+        // 刚好进位成 1、或者没有小数部分：只写整数
+        let whole = whole + i64::from(num == den);
+        let mut out = if num == 0 || num == den {
+            whole.to_string()
+        } else if whole > 0 {
+            format!("{whole} {num}/{den}")
+        } else {
+            format!("{num}/{den}")
+        };
+        if neg && !out.is_empty() && out != "0" {
+            out.insert(0, '-');
         }
         return Ok(out);
     }
-    let fmt2: String = fmt.chars().filter(|&c| c != '"' && c != '*').collect();
-    if let Some(m) = re(&DEC, r"[$ ￥#,]*0[.0]*[%]*").find(&fmt2) {
-        if let Some(s) = decimal_format(m.as_str(), x) {
-            return Ok(s);
-        }
-    }
-    Ok(cell_text(kind, cell).unwrap_or_default())
+    // 内置的短日期跟着系统走，照原实现写成 `2023-03-15`；原实现把带斜杠的年月日也写成横线
+    let has_time = fmt.contains(['h', 'H', 's', 'S']);
+    let fmt = match fmt {
+        "mm/dd/yy" => "mm-dd-yy",
+        "m/d/yy" => "yyyy-mm-dd",
+        f if f.contains("yyyy/mm/dd") && !has_time => "yyyy-mm-dd",
+        f => f,
+    };
+    // 负数、大得离谱的数不是日期：照 Excel 以外的软件那样写原来的数，不让整张表导入失败
+    crate::numfmt::format_number(fmt, x, excel_date(x, date1904)).map_or_else(raw, Ok)
 }
 
 #[cfg(test)]
@@ -960,34 +588,172 @@ mod tests {
     }
 
     #[test]
-    fn decimal_format_like_java() {
-        assert_eq!(decimal_format("0.00%", 0.25).unwrap(), "25.00%");
-        assert_eq!(decimal_format("#,##0.00", 1234567.891).unwrap(), "1,234,567.89");
-        assert_eq!(decimal_format("0.0", 2.345).unwrap(), "2.3");
-        assert_eq!(decimal_format("0", 7.6).unwrap(), "8");
-        assert_eq!(decimal_format("0", 2.5).unwrap(), "2");
-        assert_eq!(decimal_format("0", 3.5).unwrap(), "4");
-        assert_eq!(decimal_format("0.00", 123.456).unwrap(), "123.46");
-        assert_eq!(decimal_format("0", -0.4).unwrap(), "-0");
-        assert_eq!(decimal_format("$#,##0", 1234.0).unwrap(), "$1,234");
-    }
-
-    #[test]
     fn dates_like_poi() {
         let t = excel_date(45000.0, false).unwrap();
         assert_eq!((t.0, t.1, t.2), (2023, 3, 15));
-        assert_eq!(simple_date_format("yyyy年M月d日", t).unwrap(), "2023年3月15日");
-        let t = excel_date(0.5, false).unwrap();
-        assert_eq!(simple_date_format("H:mm", t).unwrap(), "12:00");
         let t = excel_date(60.0, false).unwrap(); // 1900-02-29 不存在，POI 给 1900-02-29→03-01？按 POI：wholeDays<61 不调整
         assert_eq!((t.0, t.1, t.2), (1900, 3, 1));
-        assert!(is_a_date_format(14, "m/d/yy"));
-        assert!(is_a_date_format(176, "yyyy年m月d日"));
-        assert!(!is_a_date_format(10, "0.00%"));
-        assert!(!is_a_date_format(2, "0.00"));
         assert!(excel_date(f64::NAN, false).is_none());
         assert!(excel_date(-1.0, false).is_none());
-        assert_eq!(decimal_format("0.00%", 1.0e307).unwrap(), "∞%");
-        assert!(decimal_format("0;-0", 5.0).is_none());
+    }
+
+    fn cell(fmt: &str, x: f64, kind: Kind) -> Cell {
+        Cell {
+            value: Value::Number(x),
+            style: crate::model::Style {
+                format_index: 0,
+                format: fmt.into(),
+                top_border_color: 8,
+                bottom_border_color: 8,
+                font_rgb: None,
+            },
+            // XSSF 的 <v> 原文就是 Double.toString / Excel 写出的最短表示
+            num_text: (kind == Kind::Xlsx).then(|| format!("{x}")),
+            red_text: None,
+        }
+    }
+
+    fn fmt_cell(fmt: &str, x: f64) -> String {
+        let a = format_cell(Kind::Xls, false, &cell(fmt, x, Kind::Xls)).unwrap();
+        let b = format_cell(Kind::Xlsx, false, &cell(fmt, x, Kind::Xlsx)).unwrap();
+        assert_eq!(a, b, "xls / xlsx 结果应一致：{fmt} {x}");
+        a
+    }
+
+    #[test]
+    fn general_keeps_all_digits() {
+        // 原实现转 f32：123456789 → "123456792"，13812345678 → "1.3812345E10"
+        assert_eq!(fmt_cell("General", 123456789.0), "123456789");
+        assert_eq!(fmt_cell("General", 13812345678.0), "13812345678");
+        assert_eq!(fmt_cell("General", 1234.5678), "1234.5678");
+        assert_eq!(fmt_cell("General", -1234567.891), "-1234567.891");
+        assert_eq!(fmt_cell("General", 1.0 / 3.0), "0.333333333333333");
+        assert_eq!(fmt_cell("General", 0.0), "0");
+        assert_eq!(fmt_cell("\\+0;\\-0;0", 13812345678.0), "+13812345678");
+        assert_eq!(fmt_cell("\\+0;\\-0;0", -5.0), "-5");
+    }
+
+    #[test]
+    fn time_formats_tell_minutes_from_months() {
+        // 2023-03-15 14:05:09 → 序列号
+        let x = 45000.0 + (14.0 * 3600.0 + 5.0 * 60.0 + 9.0) / 86400.0;
+        assert_eq!(fmt_cell("yyyy-mm-dd hh:mm:ss", x), "2023-03-15 14:05:09");
+        assert_eq!(fmt_cell("hh:mm:ss", x), "14:05:09");
+        assert_eq!(fmt_cell("h:mm AM/PM", x), "2:05 下午");
+        assert_eq!(fmt_cell("mm:ss", x), "05:09");
+        assert_eq!(fmt_cell("m/d/yy h:mm", x), "3/15/23 14:05");
+        assert_eq!(fmt_cell("yyyy/m/d\\ h:mm;@", x), "2023/3/15 14:05");
+        assert_eq!(fmt_cell("yyyy\"年\"m\"月\"d\"日\"", x), "2023年3月15日");
+        // 累计小时可以超过 24
+        assert_eq!(fmt_cell("[h]:mm:ss", 1.5 + 65.0 / 86400.0), "36:01:05");
+        assert_eq!(fmt_cell("[mm]:ss", 1.5), "2160:00");
+        assert_eq!(fmt_cell("mm:ss.0", x), "05:09.0");
+    }
+
+    /// 每种格式照 Excel 里显示的样子。
+    #[test]
+    fn numbers_look_like_excel() {
+        for (f, x, want) in [
+            ("0", 2.5, "3"),
+            ("0.00", 1.005, "1.01"),
+            ("0.00%", 0.12344, "12.34%"),
+            ("0.00%", 1.0, "100.00%"),
+            ("#,##0.00", 1234567.891, "1,234,567.89"),
+            ("[$¥-804]#,##0.00", 1234.56, "¥1,234.56"),
+            ("[$$-409]#,##0.00", -1234.56, "-$1,234.56"),
+            ("\"¥\"#,##0.00;[Red]\"¥\"\\-#,##0.00", -1234.56, "¥-1,234.56"),
+            ("#,##0.00\\ [$€-407]", 3.0, "3.00 €"),
+            ("_ \"¥\"* #,##0.00_ ;_ \"¥\"* \\-#,##0.00_ ;_ \"¥\"* \"-\"??_ ;_ @_ ", 1234.5, "¥1,234.50"),
+            ("_ \"¥\"* #,##0.00_ ;_ \"¥\"* \\-#,##0.00_ ;_ \"¥\"* \"-\"??_ ;_ @_ ", 0.0, "¥-"),
+            ("0.00E+00", 1.23e-5, "1.23E-05"),
+            ("0.00E+00", 1234567.0, "1.23E+06"),
+            ("0.00E+00", 9.999, "1.00E+01"),
+            ("##0.0E+0", 12345.0, "12.3E+3"),
+            ("#,###", 1234567.0, "1,234,567"),
+            ("#,##0,", 1234567.0, "1,235"),
+            (";;;", -5.0, ""),
+            ("#,##0;;", -5.0, ""),
+            ("#,##0;[Red]#,##0", -5.0, "-5"),
+            ("0\"元\"", -5.0, "-5元"),
+            ("0.0,,\"百万\"", 12345678.0, "12.3百万"),
+            ("0.00\"元\"", 12.5, "12.50元"),
+            ("\"第\"0\"章\"", 3.0, "第3章"),
+            ("000000", 123.0, "000123"),
+            ("0\\+000", 1234.0, "1+234"),
+            ("000\\-0000\\-0000", 13812345678.0, "138-1234-5678"),
+            ("0.0#", 0.125, "0.13"),
+            ("0.0#", 2.0, "2.0"),
+            ("0.00_);\\(0.00\\)", -5.0, "(5.00)"),
+            // 负数只标红的：纸上看不出来，负号留着
+            ("0.00;[Red]0.00", -5.0, "-5.00"),
+            ("[>=60]\"及格\";\"不及格\"", 59.0, "不及格"),
+            ("[>=60]\"及格\";\"不及格\"", 60.0, "及格"),
+            ("@", 12.5, "12.5"),
+            ("0.00", 1.0e18, "1000000000000000000.00"),
+        ] {
+            assert_eq!(fmt_cell(f, x), want, "{f} {x}");
+        }
+    }
+
+    #[test]
+    fn chinese_dates_look_like_excel() {
+        let x = 45000.5625; // 2023-03-15 13:30，星期三
+        for (f, want) in [
+            ("yyyy\\-mm\\-dd", "2023-03-15"),
+            ("yyyy/mm/dd\\ hh:mm", "2023/03/15 13:30"),
+            ("h\"时\"mm\"分\"", "13时30分"),
+            ("h时mm分ss秒", "13时30分00秒"),
+            ("上午/下午h\"时\"mm\"分\";@", "下午1时30分"),
+            ("yyyy/m/d\\ h:mm\\ AM/PM", "2023/3/15 1:30 下午"),
+            ("aaaa", "星期三"),
+            ("[$-804]aaa", "三"),
+            ("yyyy\"年\"m\"月\"d\"日\"\\ dddd", "2023年3月15日 星期三"),
+            ("[DBNum1][$-804]yyyy\"年\"m\"月\"d\"日\";@", "二〇二三年三月十五日"),
+            ("[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy", "2023年3月15日"),
+            ("m\"月\"d\"日\";@", "3月15日"),
+        ] {
+            assert_eq!(fmt_cell(f, x), want, "{f}");
+        }
+        // 文件里只写序号的
+        for (i, want) in [(31, "2023年3月15日"), (57, "2023年3月"), (58, "3月15日"), (32, "13时30分"), (55, "下午1时30分")] {
+            let mut c = cell("", x, Kind::Xlsx);
+            c.style.format_index = i;
+            assert_eq!(format_cell(Kind::Xlsx, false, &c).unwrap(), want, "{i}");
+        }
+    }
+
+    /// 公式算出来的文字不再当成数。
+    #[test]
+    fn text_from_formulas_is_kept() {
+        for f in ["General", "0.00", "@"] {
+            for t in ["007", "3.50", "110101199003071234", "12F", "0x10"] {
+                let mut c = cell(f, 0.0, Kind::Xlsx);
+                c.value = Value::Formula { formula: "A1".into(), cached: Box::new(Value::Text(t.into())) };
+                assert_eq!(format_cell(Kind::Xlsx, false, &c).unwrap(), t);
+            }
+        }
+    }
+
+    #[test]
+    fn negative_fractions_keep_whole_part() {
+        assert_eq!(fmt_cell("#\\ ?/?", -2.5), "-2 1/2");
+        assert_eq!(fmt_cell("#\\ ?/?", 2.5), "2 1/2");
+        assert_eq!(fmt_cell("#\\ ?/4", -0.25), "-1/4");
+        assert_eq!(fmt_cell("#\\ ??/100", -3.5), "-3 50/100");
+    }
+    #[test]
+    fn fractions_pick_the_nearest() {
+        assert_eq!(fmt_cell("# ?/?", 0.33), "1/3");
+        assert_eq!(fmt_cell("# ?/?", 0.75), "3/4");
+        assert_eq!(fmt_cell("#\\ ??/??", 1.0 + 7.0 / 16.0), "1 7/16");
+        assert_eq!(fmt_cell("# ?/?", 3.0), "3");
+        assert_eq!(fmt_cell("# ?/?", 0.0), "0");
+        assert_eq!(fmt_cell("# ?/4", 2.99), "3");
+        assert_eq!(fmt_cell("# ?/8", 5.0), "5");
+    }
+
+    #[test]
+    fn negative_number_in_a_date_format_is_kept() {
+        assert!(fmt_cell("yyyy-mm-dd", -3.0).contains("-3"));
     }
 }

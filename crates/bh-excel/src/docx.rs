@@ -8,11 +8,13 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
 use crate::model::{Cell, Error, Kind, Range, Row, Sheet, Style, Value, Workbook};
 
 const BLUE: i16 = 12;
+/// 一份文件里所有表格加起来最多多少格（跨列的按列数算）。
+const MAX_CELLS: usize = 500_000;
 
 fn is_word_el(n: Node, local: &str) -> bool {
     if !n.is_element() || n.tag_name().name() != local {
@@ -29,7 +31,8 @@ pub(crate) fn read_word_document_xml(bytes: &[u8]) -> Result<String, Error> {
         .map_err(|e| Error::Format(format!("不是合法的 .docx 压缩包：{e}")))?;
     let mut raw = Vec::new();
     let mut found = false;
-    const MAX_DOC_XML_BYTES: u64 = 128 * 1024 * 1024;
+    // 和 xlsx 单个部件的上限一致；只读这一个部件，也就是整包的解压上限
+    const MAX_DOC_XML_BYTES: u64 = 64 * 1024 * 1024;
     for i in 0..zip.len() {
         let f = zip.by_index(i).map_err(|e| Error::Format(e.to_string()))?;
         if f.name().eq_ignore_ascii_case("word/document.xml") {
@@ -60,20 +63,17 @@ fn decode_xml_bytes(raw: &[u8]) -> String {
 
 pub fn read(bytes: &[u8]) -> Result<Workbook, Error> {
     let xml = read_word_document_xml(bytes)?;
-    let doc = Document::parse_with_options(
-        &xml,
-        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
-    )
-    .map_err(|e| Error::Format(format!("解析 word/document.xml 失败：{e}")))?;
+    let doc = bh_xml::parse(&xml).map_err(|e| Error::Format(format!("解析 word/document.xml 失败：{e}")))?;
 
     let mut sheets = Vec::new();
+    let mut cells = 0;
     for tbl in doc.descendants().filter(|n| is_word_el(*n, "tbl")) {
         // 只取顶层 Word 表格（嵌套子表不拆成独立工作表，编号在过滤后递增以免跳号）
         if tbl.ancestors().skip(1).any(|a| is_word_el(a, "tbl")) {
             continue;
         }
         let next_idx = sheets.len() + 1;
-        sheets.push(parse_table(tbl, next_idx));
+        sheets.push(parse_table(tbl, next_idx, &mut cells)?);
     }
     if sheets.is_empty() {
         return Err(Error::Format(".docx 文档中没有找到表格".into()));
@@ -158,7 +158,7 @@ enum VMergeState {
 }
 
 /// 迭代收集某个节点下跳过嵌套 `<w:tbl>` 的直接 `<w:tr>` / `<w:tc>` / `<w:p>` / `<w:r>`（自动穿透 `sdt/sdtContent`、`ins`、`hyperlink`、`smartTag`，显式栈避免超深 XML 爆栈）。
-fn collect_word_elements<'a>(root: Node<'a, 'a>, target_local: &str, stop_at_nested_tbl: bool, out: &mut Vec<Node<'a, 'a>>) {
+pub(crate) fn collect_word_elements<'a>(root: Node<'a, 'a>, target_local: &str, stop_at_nested_tbl: bool, out: &mut Vec<Node<'a, 'a>>) {
     let mut stack: Vec<(Node<'a, 'a>, usize)> = root
         .children()
         .filter(|c| c.is_element())
@@ -187,7 +187,8 @@ fn collect_word_elements<'a>(root: Node<'a, 'a>, target_local: &str, stop_at_nes
     }
 }
 
-fn parse_table(tbl: Node, index: usize) -> Sheet {
+/// `cells`：到现在为止一共多少格。
+fn parse_table(tbl: Node, index: usize, cells_seen: &mut usize) -> Result<Sheet, Error> {
     let mut tbl_top_blue = false;
     let mut tbl_bot_blue = false;
     if let Some(pr) = child_el(tbl, "tblPr") {
@@ -261,6 +262,11 @@ fn parse_table(tbl: Node, index: usize) -> Sheet {
                 .clamp(1, (4096 - col).min(1024));
 
             let end_col = col + span - 1;
+            // 每格都能跨上千列，几 MB 的文件就能撑出几亿格
+            *cells_seen += span as usize;
+            if *cells_seen > MAX_CELLS {
+                return Err(Error::Format(format!("Word 表格太大，超过 {MAX_CELLS} 格")));
+            }
             let raw_vmerge = match tc_pr.and_then(|pr| child_el(pr, "vMerge")) {
                 None => VMergeState::None,
                 Some(vm) => match attr_val(vm, "val") {
@@ -406,14 +412,14 @@ fn parse_table(tbl: Node, index: usize) -> Sheet {
         col_widths_px.push(72.0);
     }
 
-    Sheet {
+    Ok(Sheet {
         name: format!("表格{index}"),
         rows,
         merges,
         default_row_height_pt: 15.0,
         col_widths_px,
         default_col_width_px: 72.0,
-    }
+    })
 }
 
 fn color_from_rpr(rpr: Option<Node>) -> (Option<[i32; 3]>, bool) {

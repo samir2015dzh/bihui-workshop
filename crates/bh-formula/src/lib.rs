@@ -3,11 +3,15 @@
 //! 运行时从系统字体目录只读加载 Cambria Math（中文回退至宋体），输出单位为毫米，
 //! 原点位于公式左上角，y 轴向下，`size_mm` 为 1em 的毫米尺寸，曲线按 0.05 像素展平。
 
+pub mod chem;
 pub mod font;
+pub mod hand;
 pub mod layout;
+pub mod library;
 pub mod parse;
 
 use font::Seg;
+use hand::{Hand, Rng, P};
 use layout::{Kind, Layout};
 use parse::Style;
 
@@ -19,17 +23,28 @@ pub struct Formula {
     /// 宽、高（毫米）。
     pub width: f64,
     pub height: f64,
+    /// 基线离上边多远（毫米）：夹在文字里时照它对齐。
+    pub baseline: f64,
 }
 
 /// 1mm 约 2.83pt（也是像素和毫米的换算）。
 pub const PT_PER_MM: f64 = 2.83;
 
 /// 四周留白（em）。原实现四周实测约 1.5~2.5mm（8mm 字号），留同样的白，
-/// 公式放到页面上的位置才和 原实现基本重合。
+/// 公式放到页面上的位置才和原实现基本重合。
 pub const PAD_EM: f64 = 0.2;
 
 /// 排版并取轮廓。字号不是有限正数、公式为空、语法错误、系统里没有 Cambria Math 时返回错误。
 pub fn outline_mm(latex: &str, size_mm: f64) -> Result<Formula, String> {
+    render(latex, size_mm, None)
+}
+
+/// 手写版：位置和大小同 [`outline_mm`]，字形换成单线笔画。
+pub fn hand_mm(latex: &str, size_mm: f64, hand: Hand) -> Result<Formula, String> {
+    render(latex, size_mm, Some(hand))
+}
+
+fn render(latex: &str, size_mm: f64, mut hand: Option<Hand>) -> Result<Formula, String> {
     if !size_mm.is_finite() || size_mm <= 0.0 || size_mm > 10_000.0 {
         return Err(format!("字号必须为合理正数（毫米）：{size_mm}"));
     }
@@ -40,23 +55,39 @@ pub fn outline_mm(latex: &str, size_mm: f64) -> Result<Formula, String> {
     let nodes = parse::parse(latex)?;
     let b = Layout { f: fonts }.list(&nodes, Style::D, false)?;
     let tol = 0.05 / (size_mm * PT_PER_MM); // em
-    let mut paths = Vec::new();
-    let to_mm = |x: f64, y: f64| [(x + PAD_EM) * size_mm, (b.h - y + PAD_EM) * size_mm];
-    for it in &b.items {
+    let mut lines = Vec::new();
+    match &mut hand {
+        None => draw(fonts, &b.items, (0.0, 0.0), tol, &mut lines),
+        Some(h) => {
+            let mut r = Rng(h.seed);
+            draw_hand(fonts, &b.items, (0.0, 0.0), tol, h, &mut r, &mut lines);
+        }
+    }
+    let to_mm = |(x, y): P| [(x + PAD_EM) * size_mm, (b.h - y + PAD_EM) * size_mm];
+    Ok(Formula {
+        paths: lines.into_iter().map(|l| l.into_iter().map(to_mm).collect()).collect(),
+        width: (b.w.max(0.0) + 2.0 * PAD_EM) * size_mm,
+        baseline: (b.h + PAD_EM) * size_mm,
+        height: ((b.h + b.d).max(0.0) + 2.0 * PAD_EM) * size_mm,
+    })
+}
+
+/// 印刷版折线，单位 em，y 向上。
+fn draw(fonts: &font::Fonts, items: &[layout::Item], o: P, tol: f64, out: &mut Vec<Vec<P>>) {
+    for it in items {
+        let (ix, iy) = (o.0 + it.x, o.1 + it.y);
         match &it.kind {
+            Kind::Char { items, .. } => draw(fonts, items, (ix, iy), tol, out),
             Kind::Rule { w, h } => {
                 if *w > 0.0 && *h > 0.0 {
-                    let (x0, y0, x1, y1) = (it.x, it.y, it.x + w, it.y + h);
-                    paths.push(vec![to_mm(x0, y0), to_mm(x1, y0), to_mm(x1, y1), to_mm(x0, y1), to_mm(x0, y0)]);
+                    out.push(vec![(ix, iy), (ix + w, iy), (ix + w, iy + h), (ix, iy + h), (ix, iy)]);
                 }
             }
-            Kind::Line { dx, dy } => {
-                paths.push(vec![to_mm(it.x, it.y), to_mm(it.x + dx, it.y + dy)]);
-            }
+            Kind::Line { dx, dy } => out.push(vec![(ix, iy), (ix + dx, iy + dy)]),
             Kind::Glyph { font, gid, scale, sx, sy } => {
-                let tr = |x: f64, y: f64| (it.x + x * scale * sx, it.y + y * scale * sy);
+                let tr = |x: f64, y: f64| (ix + x * scale * sx, iy + y * scale * sy);
                 for contour in fonts.outline(*font, *gid) {
-                    let mut pts: Vec<(f64, f64)> = Vec::new();
+                    let mut pts: Vec<P> = Vec::new();
                     let mut cur = (0.0, 0.0);
                     for s in contour {
                         match s {
@@ -83,17 +114,58 @@ pub fn outline_mm(latex: &str, size_mm: f64) -> Result<Formula, String> {
                         if pts.first() != pts.last() {
                             pts.push(pts[0]);
                         }
-                        paths.push(pts.into_iter().map(|(x, y)| to_mm(x, y)).collect());
+                        out.push(pts);
                     }
                 }
             }
         }
     }
-    Ok(Formula {
-        paths,
-        width: (b.w.max(0.0) + 2.0 * PAD_EM) * size_mm,
-        height: ((b.h + b.d).max(0.0) + 2.0 * PAD_EM) * size_mm,
-    })
+}
+
+fn bounds<'a>(it: impl Iterator<Item = &'a P>) -> Option<(P, P)> {
+    let (lo, hi) = it.fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(a, b), p| ((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1))));
+    (lo.0 <= hi.0).then_some((lo, hi))
+}
+
+/// 手写版折线：每个字符落在印刷字形的外框里，所以上下标不会叠到一起。
+fn draw_hand(fonts: &font::Fonts, items: &[layout::Item], o: P, tol: f64, h: &mut Hand, r: &mut Rng, out: &mut Vec<Vec<P>>) {
+    let amp = h.wobble.clamp(0.0, 100.0) / 100.0 * 0.035;
+    for it in items {
+        let (ix, iy) = (o.0 + it.x, o.1 + it.y);
+        match &it.kind {
+            Kind::Rule { w, h } => {
+                let l = if w >= h { [(ix, iy + h / 2.0), (ix + w, iy + h / 2.0)] } else { [(ix + w / 2.0, iy + h), (ix + w / 2.0, iy)] };
+                out.push(hand::wobble(&l, amp, r));
+            }
+            Kind::Line { dx, dy } => out.push(hand::wobble(&[(ix, iy), (ix + dx, iy + dy)], amp, r)),
+            Kind::Char { c, items } => {
+                let mut ink = Vec::new();
+                draw(fonts, items, (ix, iy), tol, &mut ink);
+                let Some((lo, hi)) = bounds(ink.iter().flatten()) else { continue };
+                let (w, ht) = (hi.0 - lo.0, hi.1 - lo.1);
+                let c = hand::plain(*c);
+                if let Some(v) = hand::strokes(c, w, ht) {
+                    for s in v {
+                        let s: Vec<P> = s.into_iter().map(|p| (lo.0 + p.0 * w, lo.1 + p.1 * ht)).collect();
+                        out.push(hand::wobble(&s, amp * 0.7, r));
+                    }
+                    continue;
+                }
+                let g = (h.glyph)(c).filter(|g| g.iter().any(|s| s.len() > 1));
+                let Some((g, (a, b))) = g.and_then(|g| bounds(g.iter().flatten()).map(|q| (g, q))) else {
+                    out.append(&mut ink);
+                    continue;
+                };
+                let (gw, gh) = ((b.0 - a.0).max(1e-9), (b.1 - a.1).max(1e-9));
+                let k = (ht / gh).min(w * 1.12 / gw);
+                let (cx, cy) = ((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0);
+                for s in g.into_iter().filter(|s| s.len() > 1) {
+                    out.push(s.into_iter().map(|p| (cx + (p.0 - (a.0 + b.0) / 2.0) * k, cy - (p.1 - (a.1 + b.1) / 2.0) * k)).collect());
+                }
+            }
+            Kind::Glyph { .. } => draw(fonts, std::slice::from_ref(it), o, tol, out),
+        }
+    }
 }
 
 fn dist_sq_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -128,5 +200,12 @@ mod round3_tests {
         let f = outline_mm(r"\!\!\!", 8.0).expect("negative spaces should succeed");
         assert!(f.width >= 0.0, "width must be >= 0, got {}", f.width);
         assert!(f.height >= 0.0, "height must be >= 0, got {}", f.height);
+    }
+    #[test]
+    fn array_lines_are_drawn() {
+        let strokes = |s: &str| outline_mm(s, 8.0).unwrap().paths.len();
+        let plain = strokes(r"\begin{array}{ccc}1&2&3\\4&5&6\end{array}");
+        assert_eq!(strokes(r"\begin{array}{cc|c}1&2&3\\4&5&6\end{array}"), plain + 1);
+        assert_eq!(strokes(r"\begin{array}{|cc|c|}\hline 1&2&3\\\hline 4&5&6\\\hline\end{array}"), plain + 6);
     }
 }

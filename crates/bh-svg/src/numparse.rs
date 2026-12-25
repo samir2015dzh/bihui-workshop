@@ -1,4 +1,4 @@
-//! SVG 解析器里的数字解析和文本扫描（、`n.aM_u`，源自 AndroidSVG 的
+//! SVG 解析器里的数字解析和文本扫描（源自 AndroidSVG 的
 //! `NumberParser` / `TextScanner`）。
 //!
 //! 数字不是用标准库按十进制正确舍入解析的：先把有效数字攒成 `long`，转成 `float`，
@@ -20,7 +20,7 @@ const NEG: [f32; 39] = [
     1.0E-32, 1.0E-33, 1.0E-34, 1.0E-35, 1.0E-36, 1.0E-37, 1.0E-38,
 ];
 
-/// `n.l.a(String, start, end)`：从 `start` 开始解析一个数，返回值和结束位置。失败返回 NaN。
+/// 从 `start` 开始解析一个数，返回值和结束位置。失败返回 NaN。
 pub fn parse_number(s: &[u8], start: usize, end: usize) -> (f32, usize) {
     let mut pos = start;
     if pos >= end {
@@ -76,7 +76,7 @@ pub fn parse_number(s: &[u8], start: usize, end: usize) -> (f32, usize) {
         }
         pos += 1;
     }
-    // 原版就是拿绝对位置和相对位置比，照抄
+    // 原实现就是拿绝对位置和相对位置比，照抄
     if dot && pos as i64 == dot_pos as i64 + 1 {
         return (f32::NAN, pos);
     }
@@ -149,7 +149,7 @@ pub fn parse_number(s: &[u8], start: usize, end: usize) -> (f32, usize) {
     (if neg { -f } else { f }, pos)
 }
 
-/// `n.aM_u`：文本扫描器。
+/// 文本扫描器。
 pub struct Scanner<'a> {
     pub s: &'a [u8],
     pub pos: usize,

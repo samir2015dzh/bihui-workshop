@@ -32,31 +32,29 @@ impl LineSplitter {
 
     /// 喂一块字节，返回其中完整的非空行。
     ///
-    /// 和 标准 一样：收缓冲（上次剩的半行 + 这一块）超过 1024 字节时 `ByteBuffer.put`
-    /// 抛 `BufferOverflowException`，这一块整个丢掉，剩的半行保持不变。
+    /// 和原实现的不同：
+    /// - 不管方言，一律按 `\n` 切、去掉行尾的 `\r`：有的 Grbl 克隆板只回 `\n`，以前一行都切不出来；有的 Marlin 回 `\r\n`，以前不算 ok；
+    /// - 按字节攒半行，凑成整行再解码：半个汉字被拆在两次读里不会变成乱码；
+    /// - 收缓冲满了不再把新来的一整块丢掉（里面的 ok 丢了，发送队列就永远等着）：只丢掉那条超过 1024 字节还没结束的乱码行。
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        if self.buf.len() + chunk.len() > RX_BUFFER_CAPACITY {
-            return Vec::new();
-        }
-        self.buf.extend_from_slice(chunk);
-        let text = String::from_utf8_lossy(&self.buf).into_owned();
-        self.buf.clear();
+        let _ = &self.delimiter;
         let mut lines = Vec::new();
-        let mut start = 0;
-        while let Some(pos) = text[start..].find(&self.delimiter) {
-            let piece = &text[start..start + pos];
-            if !piece.is_empty() {
-                lines.push(piece.to_string());
-            }
-            start += pos + self.delimiter.len();
-        }
-        if start < text.len() {
-            let tail = &text[start..];
-            let max_keep = RX_BUFFER_CAPACITY.saturating_sub(self.delimiter.len());
-            if tail.len() <= max_keep {
-                self.buf.extend_from_slice(tail.as_bytes());
+        for &b in chunk {
+            if b == b'\n' {
+                let mut line = std::mem::take(&mut self.buf);
+                while line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                // 刚连上时波特率还没对齐会收到一串乱码，和后面的应答连成一行：去掉开头的乱码，不然 `ok` 认不出来
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_start_matches(|c: char| c == '\u{FFFD}' || (c.is_control() && c != '\t'));
+                if !text.is_empty() {
+                    lines.push(text.to_string());
+                }
+            } else if self.buf.len() < RX_BUFFER_CAPACITY {
+                self.buf.push(b);
             } else {
-                // 防止非 UTF-8 乱码经 `from_utf8_lossy` 膨胀 3 倍超过 1024 字节导致后续收包永久死锁
+                // 一行超过 1024 字节还没结束：是乱码，丢掉重新攒
                 self.buf.clear();
             }
         }
@@ -99,6 +97,8 @@ impl Port {
     pub fn attach(&mut self, transport: Box<dyn Transport>) -> bool {
         self.opened = transport.is_open();
         self.transport = Some(transport);
+        // 上次断开时往坏掉的口写抬笔留下的错，和新换上的口无关
+        self.last_error = None;
         self.rx.clear();
         self.tx.clear();
         self.opened
@@ -205,31 +205,29 @@ mod tests {
     }
 
     #[test]
-    fn lf_dialect_keeps_cr() {
-        // Marlin 按 "\n" 切行，"ok\r\n" 会保留末尾 "\r"（不匹配纯 "ok"）
+    fn any_line_ending_works() {
         let mut s = LineSplitter::new("\n");
-        assert_eq!(s.push(b"ok\nok\r\n"), vec!["ok", "ok\r"]);
+        assert_eq!(s.push(b"ok\nok\r\n"), vec!["ok", "ok"]);
+        let mut g = LineSplitter::new("\r\n");
+        assert_eq!(g.push(b"ok\nok\r\n"), vec!["ok", "ok"]);
     }
 
     #[test]
-    fn overflow_drops_chunk_like_java() {
+    fn full_buffer_does_not_drop_the_next_ok() {
         let mut s = LineSplitter::new("\r\n");
         assert!(s.push(&[b'a'; 1000]).is_empty());
-        // 1000 + 30 > 1024：整块丢掉
-        assert!(s.push(&[b'b'; 30]).is_empty());
-        assert_eq!(s.pending().len(), 1000);
-        assert_eq!(s.push(b"\r\n"), vec!["a".repeat(1000)]);
+        assert_eq!(s.push(b"bb\r\nok\r\n"), vec![format!("{}bb", "a".repeat(1000)), "ok".into()]);
+        // 超长乱码行丢掉，后面的应答照样收
+        assert!(s.push(&[b'x'; 3000]).is_empty());
+        assert_eq!(s.push(b"\r\nok\r\n").last().map(String::as_str), Some("ok"));
     }
 
     #[test]
-    fn split_utf8_char_becomes_replacement_like_java() {
-        // 半个汉字被拆在两次读里：标准 new String(bytes) 会把残缺字节变成 U+FFFD 再存回去
+    fn split_utf8_char_survives() {
         let mut s = LineSplitter::new("\n");
         let bytes = "纸".as_bytes();
         assert!(s.push(&bytes[..2]).is_empty());
-        let lines = s.push(&[bytes[2], b'\n']);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains('\u{FFFD}'));
+        assert_eq!(s.push(&[bytes[2], b'\n']), vec!["纸"]);
     }
 
     #[test]

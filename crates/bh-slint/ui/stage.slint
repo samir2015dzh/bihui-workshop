@@ -1,0 +1,119 @@
+// 画布：把 Rust 给出的绘制指令逐条画出来，并把鼠标事件送回去。
+import { T, U, Op } from "theme.slint";
+
+// 虚线花样必须是字面量，所以每种花样单独列一条
+component DashPath inherits Path {
+  in property <Op> op;
+  x: -op.width / 2; y: -op.width / 2;
+  viewbox-x: op.vx; viewbox-y: op.vy; viewbox-width: op.vw; viewbox-height: op.vh;
+  commands: op.cmds; stroke: op.stroke; stroke-width: op.width;
+}
+
+export component OpView inherits Rectangle {
+  in property <Op> op;
+  x: 0; y: 0; width: 100%; height: 100%;
+  // Path 会按线宽往里缩，元素四周各放大半个线宽抵消
+  if op.kind == 0 && op.dash-on <= 0px: Path {
+    x: -op.width / 2; y: -op.width / 2; width: root.width + op.width; height: root.height + op.width;
+    viewbox-x: op.vx; viewbox-y: op.vy; viewbox-width: op.vw; viewbox-height: op.vh;
+    commands: op.cmds; fill: op.fill; stroke: op.stroke; stroke-width: op.width;
+    stroke-line-cap: op.round ? LineCap.round : LineCap.butt; stroke-line-join: op.round ? LineJoin.round : LineJoin.miter;
+  }
+  if op.kind == 0 && op.dash-on == 4px && op.dash-off == 3px: DashPath { op: op; width: root.width + op.width; height: root.height + op.width; stroke-dash-array: [4px, 3px]; }
+  if op.kind == 0 && op.dash-on == 4px && op.dash-off == 4px: DashPath { op: op; width: root.width + op.width; height: root.height + op.width; stroke-dash-array: [4px, 4px]; }
+  if op.kind == 0 && op.dash-on == 3px && op.dash-off == 3px: DashPath { op: op; width: root.width + op.width; height: root.height + op.width; stroke-dash-array: [3px, 3px]; }
+  if op.kind == 0 && op.dash-on == 2px && op.dash-off == 2px: DashPath { op: op; width: root.width + op.width; height: root.height + op.width; stroke-dash-array: [2px, 2px]; }
+  if op.kind == 1: Text {
+    x: op.center ? op.x - self.width / 2 : op.right ? op.x - self.width : op.x;
+    y: op.h < 0px ? op.y - self.height / 2 : op.y - op.h;
+    text: op.text; font-size: op.size; font-weight: op.weight; font-family: op.mono ? T.mono : "";
+    color: op.fill;
+    transform-rotation: op.rot * 1deg;
+    transform-origin: { x: op.center ? self.width / 2 : 0px, y: op.h < 0px ? self.height / 2 : op.h };
+  }
+  if op.kind == 2: Rectangle {
+    x: op.x; y: op.y; width: op.w; height: op.h; background: op.fill;
+    drop-shadow-blur: 28px; drop-shadow-offset-y: 8px; drop-shadow-color: #0f172a29;
+    Rectangle { x: 0; y: 0; width: 100%; height: 100%; border-width: 1px; border-color: op.stroke; }
+  }
+  if op.kind == 3: Image { x: op.x; y: op.y; width: op.w; height: op.h; source: op.img; opacity: op.alpha; image-fit: fill; }
+}
+
+export component StageView inherits Rectangle {
+  in property <[Op]> ops;
+  in property <[Op]> over;
+  in property <float> angle;
+  in property <length> cx;
+  in property <length> cy;
+  in property <int> cursor;
+  in property <string> hud;
+  // 松手时 hud 先变空再淡出：淡出时还显示最后一次的字，不然会闪一下空胶囊
+  property <string> hud-last;
+  changed hud => { if (hud != "") { hud-last = hud; } }
+  in property <length> hud-x;
+  in property <length> hud-y;
+  in property <length> caret-x;
+  in property <length> caret-y;
+  in property <length> caret-h: 20px;
+  in property <bool> ime-on;
+  // kind：0 移动 1 按下 2 松开 3 离开 4 取消；button：0 左 1 中 2 右
+  callback pointer(kind: int, button: int, x: length, y: length, shift: bool, alt: bool);
+  callback wheel(x: length, y: length, dx: length, dy: length, ctrl: bool, shift: bool);
+  callback double(x: length, y: length);
+  callback resized(w: length, h: length);
+  callback ime-text(string);
+  callback ime-key(key: string, ctrl: bool, shift: bool) -> bool;
+  callback ime-focus(bool);
+  public function focus-ime() { ime.focus(); }
+
+  clip: true;
+  background: T.stage;
+  init => { resized(self.width, self.height); }
+  changed width => { resized(self.width, self.height); }
+  changed height => { resized(self.width, self.height); }
+  Rectangle { background: @radial-gradient(circle, T.accent.with-alpha(4%) 0%, T.accent.with-alpha(0%) 72%); }
+
+  // 文字页直接打字用：放在光标处，输入法候选框会跟着走；本身不画任何东西
+  ime := TextInput {
+    x: caret-x; y: caret-y; width: 2px; height: caret-h;
+    enabled: ime-on; color: transparent; text-cursor-width: 0px; font-size: max(8px, caret-h * 0.7);
+    selection-background-color: transparent;
+    edited => { if (self.text != "") { ime-text(self.text); self.text = ""; } }
+    key-pressed(e) => {
+      if (self.preedit-text != "") { return reject; }
+      ime-key(e.text, e.modifiers.control, e.modifiers.shift) ? accept : reject
+    }
+    changed has-focus => { ime-focus(self.has-focus); }
+  }
+
+  ta := TouchArea {
+    mouse-cursor: cursor == 1 ? grab : cursor == 2 ? grabbing : cursor == 3 ? move : cursor == 4 ? text : cursor == 5 ? crosshair
+      : cursor == 6 ? col-resize : cursor == 7 ? row-resize : cursor == 8 ? ew-resize : cursor == 9 ? ns-resize : cursor == 10 ? nwse-resize : default;
+    pointer-event(e) => {
+      if (e.kind == PointerEventKind.down) { U.tip = ""; U.blur(); }
+      pointer(e.kind == PointerEventKind.down ? 1 : e.kind == PointerEventKind.up ? 2 : e.kind == PointerEventKind.cancel ? 4 : 0,
+        e.button == PointerEventButton.middle ? 1 : e.button == PointerEventButton.right ? 2 : 0,
+        self.mouse-x, self.mouse-y, e.modifiers.shift, e.modifiers.alt);
+    }
+    scroll-event(e) => { wheel(self.mouse-x, self.mouse-y, e.delta-x, e.delta-y, e.modifiers.control, e.modifiers.shift); accept }
+    double-clicked => { double(self.mouse-x, self.mouse-y); }
+    changed has-hover => { if (!self.has-hover) { pointer(3, 0, self.mouse-x, self.mouse-y, false, false); } }
+  }
+
+  Rectangle {
+    x: 0; y: 0; width: 100%; height: 100%;
+    transform-rotation: angle * 1deg;
+    transform-origin: { x: cx, y: cy };
+    for o in ops: OpView { op: o; }
+  }
+  for o in over: OpView { op: o; }
+
+  Rectangle {
+    x: hud-x - self.width / 2; y: hud-y - self.height * 1.35;
+    height: 23px; width: hl.preferred-width; border-radius: 11.5px; background: #141821e0;
+    drop-shadow-blur: 14px; drop-shadow-offset-y: 4px; drop-shadow-color: T.shadow-sm;
+    opacity: hud != "" ? 1 : 0;
+    animate opacity { duration: 140ms; easing: ease; }
+    hl := HorizontalLayout { padding-left: 9px; padding-right: 9px; Text { text: hud != "" ? hud : hud-last; color: white; font-family: T.mono; font-size: 11px; vertical-alignment: center; } }
+  }
+}

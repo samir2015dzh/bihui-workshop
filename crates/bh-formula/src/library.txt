@@ -1,0 +1,201 @@
+# 数学 / 代数
+完全平方 | (a \pm b)^2 = a^2 \pm 2ab + b^2
+平方差 | a^2 - b^2 = (a+b)(a-b)
+立方和差 | a^3 \pm b^3 = (a \pm b)(a^2 \mp ab + b^2)
+求根公式 | x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
+根与系数 | x_1 + x_2 = -\frac{b}{a}, \quad x_1 x_2 = \frac{c}{a}
+对数运算 | \log_a (MN) = \log_a M + \log_a N
+换底公式 | \log_a b = \frac{\log_c b}{\log_c a}
+均值不等式 | \frac{a+b}{2} \geq \sqrt{ab} \quad (a, b > 0)
+柯西不等式 | \left( \sum_{i=1}^{n} a_i b_i \right)^2 \leq \sum_{i=1}^{n} a_i^2 \sum_{i=1}^{n} b_i^2
+等差数列 | S_n = \frac{n(a_1 + a_n)}{2} = n a_1 + \frac{n(n-1)}{2} d
+等比数列 | S_n = \frac{a_1 (1 - q^n)}{1 - q} \quad (q \neq 1)
+平方和 | \sum_{k=1}^{n} k^2 = \frac{n(n+1)(2n+1)}{6}
+二项式定理 | (a+b)^n = \sum_{k=0}^{n} \binom{n}{k} a^{n-k} b^k
+分段函数 | |x| = \begin{cases} x, & x \geq 0 \\ -x, & x < 0 \end{cases}
+方程组 | \begin{cases} x + y = 5 \\ 2x - y = 1 \end{cases}
+# 数学 / 几何与三角
+勾股定理 | a^2 + b^2 = c^2
+三角形面积 | S = \frac{1}{2} ab \sin C
+海伦公式 | S = \sqrt{p(p-a)(p-b)(p-c)}
+正弦定理 | \frac{a}{\sin A} = \frac{b}{\sin B} = \frac{c}{\sin C} = 2R
+余弦定理 | a^2 = b^2 + c^2 - 2bc \cos A
+同角关系 | \sin^2 \alpha + \cos^2 \alpha = 1
+两角和正弦 | \sin(\alpha \pm \beta) = \sin\alpha \cos\beta \pm \cos\alpha \sin\beta
+两角和余弦 | \cos(\alpha \pm \beta) = \cos\alpha \cos\beta \mp \sin\alpha \sin\beta
+两角和正切 | \tan(\alpha \pm \beta) = \frac{\tan\alpha \pm \tan\beta}{1 \mp \tan\alpha \tan\beta}
+二倍角 | \cos 2\alpha = 2\cos^2 \alpha - 1 = 1 - 2\sin^2 \alpha
+圆的方程 | (x-a)^2 + (y-b)^2 = r^2
+椭圆 | \frac{x^2}{a^2} + \frac{y^2}{b^2} = 1 \quad (a > b > 0)
+双曲线 | \frac{x^2}{a^2} - \frac{y^2}{b^2} = 1
+抛物线 | y^2 = 2px \quad (p > 0)
+点到直线距离 | d = \frac{|Ax_0 + By_0 + C|}{\sqrt{A^2 + B^2}}
+球 | V = \frac{4}{3}\pi R^3, \quad S = 4\pi R^2
+圆锥体积 | V = \frac{1}{3}\pi r^2 h
+三角形全等 | \triangle ABC \cong \triangle DEF
+平行与垂直 | \because AB \parallel CD, \quad \therefore \angle 1 = \angle 2
+# 数学 / 微积分
+导数定义 | f'(x_0) = \lim_{\Delta x \to 0} \frac{f(x_0 + \Delta x) - f(x_0)}{\Delta x}
+乘积求导 | (uv)' = u'v + uv'
+商的求导 | \left( \frac{u}{v} \right)' = \frac{u'v - uv'}{v^2}
+链式法则 | \frac{dy}{dx} = \frac{dy}{du} \cdot \frac{du}{dx}
+第一重要极限 | \lim_{x \to 0} \frac{\sin x}{x} = 1
+第二重要极限 | \lim_{x \to \infty} \left( 1 + \frac{1}{x} \right)^x = e
+牛顿－莱布尼茨 | \int_{a}^{b} f(x)\,dx = F(b) - F(a)
+分部积分 | \int u\,dv = uv - \int v\,du
+泰勒公式 | f(x) = \sum_{n=0}^{\infty} \frac{f^{(n)}(x_0)}{n!} (x - x_0)^n
+指数级数 | e^x = 1 + x + \frac{x^2}{2!} + \frac{x^3}{3!} + \cdots
+欧拉公式 | e^{i\pi} + 1 = 0
+高斯积分 | \int_{-\infty}^{+\infty} e^{-x^2}\,dx = \sqrt{\pi}
+偏导数 | \frac{\partial^2 u}{\partial x^2} + \frac{\partial^2 u}{\partial y^2} = 0
+格林公式 | \oint_L P\,dx + Q\,dy = \iint_D \left( \frac{\partial Q}{\partial x} - \frac{\partial P}{\partial y} \right) dx\,dy
+傅里叶级数 | f(x) = \frac{a_0}{2} + \sum_{n=1}^{\infty} (a_n \cos nx + b_n \sin nx)
+拉格朗日中值 | f'(\xi) = \frac{f(b) - f(a)}{b - a}
+# 数学 / 向量与矩阵
+数量积 | \vec{a} \cdot \vec{b} = |\vec{a}| |\vec{b}| \cos\theta
+坐标数量积 | \vec{a} \cdot \vec{b} = x_1 x_2 + y_1 y_2
+向量共线 | \overrightarrow{AB} = \lambda \overrightarrow{AC}
+二阶行列式 | \begin{vmatrix} a & b \\ c & d \end{vmatrix} = ad - bc
+二阶逆矩阵 | A^{-1} = \frac{1}{|A|} \begin{pmatrix} d & -b \\ -c & a \end{pmatrix}
+三阶矩阵 | \begin{pmatrix} a_{11} & a_{12} & a_{13} \\ a_{21} & a_{22} & a_{23} \\ a_{31} & a_{32} & a_{33} \end{pmatrix}
+特征方程 | \det(A - \lambda E) = 0
+线性方程组 | A\vec{x} = \vec{b}
+转置 | (AB)^T = B^T A^T
+# 数学 / 概率统计与集合
+平均数 | \bar{x} = \frac{1}{n} \sum_{i=1}^{n} x_i
+方差 | s^2 = \frac{1}{n} \sum_{i=1}^{n} (x_i - \bar{x})^2
+排列数 | A_n^m = \frac{n!}{(n-m)!}
+组合数 | C_n^m = \frac{n!}{m!(n-m)!}
+条件概率 | P(B|A) = \frac{P(AB)}{P(A)}
+贝叶斯公式 | P(A_i|B) = \frac{P(A_i) P(B|A_i)}{\sum_{j} P(A_j) P(B|A_j)}
+二项分布 | P(X=k) = C_n^k p^k (1-p)^{n-k}
+正态分布 | f(x) = \frac{1}{\sqrt{2\pi}\sigma} e^{-\frac{(x-\mu)^2}{2\sigma^2}}
+期望 | E(X) = \sum_{i=1}^{n} x_i p_i
+线性回归 | \hat{b} = \frac{\sum (x_i - \bar{x})(y_i - \bar{y})}{\sum (x_i - \bar{x})^2}
+集合交并 | A \cup B, \quad A \cap B, \quad A \subseteq B
+全称与存在 | \forall x \in \mathbb{R}, \quad \exists y > 0
+容斥原理 | |A \cup B| = |A| + |B| - |A \cap B|
+# 物理 / 力学
+匀变速速度 | v = v_0 + at
+匀变速位移 | x = v_0 t + \frac{1}{2} a t^2
+速度位移关系 | v^2 - v_0^2 = 2ax
+牛顿第二定律 | \vec{F} = m\vec{a}
+滑动摩擦力 | f = \mu F_N
+胡克定律 | F = kx
+万有引力 | F = G \frac{m_1 m_2}{r^2}
+引力势能 | E_p = -\frac{GMm}{r}
+向心力 | F = m\frac{v^2}{r} = m\omega^2 r = m\frac{4\pi^2}{T^2} r
+开普勒第三定律 | \frac{a^3}{T^2} = k
+动能 | E_k = \frac{1}{2} m v^2
+动能定理 | W = \frac{1}{2} m v_2^2 - \frac{1}{2} m v_1^2
+机械能守恒 | \frac{1}{2} m v_1^2 + mgh_1 = \frac{1}{2} m v_2^2 + mgh_2
+动量定理 | F \Delta t = m v' - m v
+动量守恒 | m_1 v_1 + m_2 v_2 = m_1 v_1' + m_2 v_2'
+功率 | P = \frac{W}{t} = Fv
+转动定律 | M = J\alpha
+第一宇宙速度 | v_1 = \sqrt{\frac{GM}{R}} = 7.9 \,\mathrm{km/s}
+# 物理 / 振动与波
+单摆周期 | T = 2\pi \sqrt{\frac{l}{g}}
+弹簧振子 | T = 2\pi \sqrt{\frac{m}{k}}
+简谐运动 | x = A \sin(\omega t + \varphi)
+波速 | v = \lambda f = \frac{\lambda}{T}
+波动方程 | \frac{\partial^2 y}{\partial t^2} = v^2 \frac{\partial^2 y}{\partial x^2}
+# 物理 / 电场与电路
+库仑定律 | F = k \frac{q_1 q_2}{r^2}
+库仑定律（矢量） | \vec{F} = \frac{1}{4\pi\varepsilon_0} \frac{q_1 q_2}{r^2} \hat{r}
+电场强度 | E = \frac{F}{q} = k\frac{Q}{r^2}
+匀强电场 | E = \frac{U}{d}
+电容 | C = \frac{Q}{U} = \frac{\varepsilon_r S}{4\pi k d}
+高斯定理 | \oint_S \vec{E} \cdot d\vec{S} = \frac{1}{\varepsilon_0} \sum q
+欧姆定律 | I = \frac{U}{R}
+闭合电路 | I = \frac{E}{R + r}
+电阻定律 | R = \rho \frac{L}{S}
+焦耳定律 | Q = I^2 R t
+并联电阻 | \frac{1}{R} = \frac{1}{R_1} + \frac{1}{R_2}
+静电场环路 | \oint_L \vec{E} \cdot d\vec{l} = 0
+# 物理 / 磁场与电磁感应
+安培力 | F = BIL \sin\theta
+安培力微元 | d\vec{F} = I d\vec{l} \times \vec{B}
+洛伦兹力 | \vec{F} = q\vec{v} \times \vec{B}
+回旋半径 | r = \frac{mv}{qB}, \quad T = \frac{2\pi m}{qB}
+毕奥－萨伐尔定律 | d\vec{B} = \frac{\mu_0}{4\pi} \frac{I d\vec{l} \times \hat{r}}{r^2}
+安培环路定理 | \oint_L \vec{B} \cdot d\vec{l} = \mu_0 \sum I
+法拉第电磁感应 | \varepsilon = -N \frac{d\Phi}{dt}
+切割磁感线 | E = BLv
+自感电动势 | E = L \frac{\Delta I}{\Delta t}
+变压器 | \frac{U_1}{U_2} = \frac{n_1}{n_2}
+交流有效值 | U = \frac{U_m}{\sqrt{2}}
+麦克斯韦方程 | \nabla \times \vec{E} = -\frac{\partial \vec{B}}{\partial t}
+# 物理 / 热学
+理想气体 | pV = nRT
+气体状态 | \frac{p_1 V_1}{T_1} = \frac{p_2 V_2}{T_2}
+比热容 | Q = cm\Delta t
+热力学第一定律 | \Delta U = Q + W
+熵 | dS = \frac{\delta Q}{T}
+卡诺效率 | \eta = 1 - \frac{T_2}{T_1}
+# 物理 / 光与近代物理
+折射定律 | n = \frac{\sin i}{\sin r}
+透镜成像 | \frac{1}{f} = \frac{1}{u} + \frac{1}{v}
+双缝干涉 | \Delta x = \frac{L}{d} \lambda
+光电效应 | E_k = h\nu - W_0
+质能方程 | E = mc^2
+德布罗意波 | \lambda = \frac{h}{p}
+半衰期 | N = N_0 \left( \frac{1}{2} \right)^{\frac{t}{T}}
+不确定关系 | \Delta x \Delta p \geq \frac{h}{4\pi}
+薛定谔方程 | i\hbar \frac{\partial \psi}{\partial t} = \hat{H} \psi
+洛伦兹因子 | \gamma = \frac{1}{\sqrt{1 - \frac{v^2}{c^2}}}
+# 化学 / 常见反应
+氢气燃烧 | \ce{2H2 + O2 ->[点燃] 2H2O}
+碳完全燃烧 | \ce{C + O2 =[点燃] CO2}
+甲烷燃烧 | \ce{CH4 + 2O2 =[点燃] CO2 + 2H2O}
+铁丝燃烧 | \ce{3Fe + 2O2 =[点燃] Fe3O4}
+高锰酸钾制氧 | \ce{2KMnO4 =[\Delta] K2MnO4 + MnO2 + O2 ^}
+氯酸钾制氧 | \ce{2KClO3 =[MnO2][\Delta] 2KCl + 3O2 ^}
+双氧水制氧 | \ce{2H2O2 =[MnO2] 2H2O + O2 ^}
+电解水 | \ce{2H2O =[通电] 2H2 ^ + O2 ^}
+制二氧化碳 | \ce{CaCO3 + 2HCl = CaCl2 + H2O + CO2 ^}
+石灰水检验 | \ce{Ca(OH)2 + CO2 = CaCO3 v + H2O}
+锌与稀硫酸 | \ce{Zn + H2SO4 = ZnSO4 + H2 ^}
+铁置换铜 | \ce{Fe + CuSO4 = FeSO4 + Cu}
+氧化铁炼铁 | \ce{Fe2O3 + 3CO =[高温] 2Fe + 3CO2}
+铝热反应 | \ce{2Al + Fe2O3 =[高温] 2Fe + Al2O3}
+钠与水 | \ce{2Na + 2H2O = 2NaOH + H2 ^}
+实验室制氯气 | \ce{MnO2 + 4HCl(浓) =[\Delta] MnCl2 + Cl2 ^ + 2H2O}
+铜与浓硫酸 | \ce{Cu + 2H2SO4(浓) =[\Delta] CuSO4 + SO2 ^ + 2H2O}
+# 化学 / 可逆反应与平衡
+合成氨 | \ce{N2 + 3H2 <=>[高温、高压][催化剂] 2NH3}
+二氧化硫氧化 | \ce{2SO2 + O2 <=>[催化剂][\Delta] 2SO3}
+锌离子两性 | \ce{Zn^2+ <=>[+2OH^-][+2H^+] Zn(OH)2 v <=>[+2OH^-][+2H^+] [Zn(OH)4]^2-}
+氨水电离 | \ce{NH3.H2O <=> NH4+ + OH-}
+醋酸电离 | \ce{CH3COOH <=> CH3COO- + H+}
+平衡常数 | K = \frac{c^p(C) \cdot c^q(D)}{c^m(A) \cdot c^n(B)}
+电离常数 | K_a = \frac{c(\ce{H+}) \cdot c(\ce{A-})}{c(\ce{HA})}
+水的离子积 | K_w = c(\ce{H+}) \cdot c(\ce{OH-}) = 1 \times 10^{-14}
+溶度积 | K_{sp} = c(\ce{Ag+}) \cdot c(\ce{Cl-})
+# 化学 / 离子与氧化还原
+酸碱中和 | \ce{H+ + OH- = H2O}
+氯离子检验 | \ce{Ag+ + Cl- = AgCl v}
+硫酸根检验 | \ce{Ba^2+ + SO4^2- = BaSO4 v}
+铁离子氧化铜 | \ce{2Fe^3+ + Cu = 2Fe^2+ + Cu^2+}
+酸性高锰酸钾 | \ce{MnO4- + 5Fe^2+ + 8H+ = Mn^2+ + 5Fe^3+ + 4H2O}
+锌铜电池负极 | \ce{Zn - 2e- = Zn^2+}
+吸氧腐蚀正极 | \ce{O2 + 2H2O + 4e- = 4OH-}
+# 化学 / 有机
+乙烯加成 | \ce{CH2=CH2 + Br2 -> CH2BrCH2Br}
+乙醇催化氧化 | \ce{2CH3CH2OH + O2 ->[Cu][\Delta] 2CH3CHO + 2H2O}
+酯化反应 | \ce{CH3COOH + C2H5OH <=>[浓硫酸][\Delta] CH3COOC2H5 + H2O}
+乙醇脱水 | \ce{CH3CH2OH ->[浓硫酸][170\degree C] CH2=CH2 ^ + H2O}
+苯的硝化 | \ce{C6H6 + HNO3 ->[浓硫酸][\Delta] C6H5NO2 + H2O}
+聚乙烯 | \ce{nCH2=CH2 ->[催化剂] [CH2-CH2]_n}
+葡萄糖氧化 | \ce{C6H12O6 + 6O2 ->[酶] 6CO2 + 6H2O}
+# 化学 / 计算
+物质的量 | n = \frac{m}{M} = \frac{N}{N_A}
+气体摩尔体积 | n = \frac{V}{V_m}, \quad V_m = 22.4 \,\mathrm{L/mol}
+物质的量浓度 | c = \frac{n}{V} = \frac{1000 \rho w}{M}
+酸碱度 | \mathrm{pH} = -\lg c(\ce{H+})
+质量分数 | w = \frac{m_{\text{溶质}}}{m_{\text{溶液}}} \times 100\%
+反应热 | \Delta H = \sum E_{\text{反应物}} - \sum E_{\text{生成物}}
+反应速率 | v = \frac{\Delta c}{\Delta t}
+吉布斯自由能 | \Delta G = \Delta H - T\Delta S
+阿伦尼乌斯公式 | k = A e^{-\frac{E_a}{RT}}
+能斯特方程 | E = E^{\ominus} - \frac{RT}{nF} \ln Q

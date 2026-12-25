@@ -3,15 +3,16 @@
 //! - `.doc`：基于内置 OLE2 复合文档容器 `cfb` 解析 Word 97-2003 `WordDocument` 与 `1Table`/`0Table` 的 Piece Table（`Clx`/`Pcdt`）。
 //! - `.txt` / 其他纯文本：按指定编码（`UTF-8` / `GBK`）或 BOM + UTF-8 回退 `GBK` 自动解码。
 
-use roxmltree::{Document, Node};
+use roxmltree::Node;
 
-use crate::docx::read_word_document_xml;
+use crate::docx::{collect_word_elements, read_word_document_xml};
 use crate::model::Error;
 use crate::xls::cfb::Cfb;
 
 /// 从文件字节提取排版正文；`encoding_hint` 可传 `Some("UTF-8")`、`Some("GBK")` 或 `None`（自动探测）。
 pub fn extract_document_text(data: &[u8], encoding_hint: Option<&str>) -> Result<String, Error> {
-    if data.starts_with(b"PK") {
+    // 只看「PK」两个字母不行：正文以「PK赛通知」开头的 txt 也会被当成 Word 文档
+    if data.starts_with(b"PK\x03\x04") {
         return extract_docx_body(data);
     }
     if data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
@@ -44,11 +45,7 @@ fn normalize_newlines(s: &str) -> String {
 
 fn extract_docx_body(bytes: &[u8]) -> Result<String, Error> {
     let xml = read_word_document_xml(bytes)?;
-    let doc = Document::parse_with_options(
-        &xml,
-        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
-    )
-    .map_err(|e| Error::Format(format!("解析 .docx XML 失败：{e}")))?;
+    let doc = bh_xml::parse(&xml).map_err(|e| Error::Format(format!("解析 .docx XML 失败：{e}")))?;
 
     let mut lines = Vec::new();
     let root = doc
@@ -71,9 +68,15 @@ fn collect_docx_blocks(node: Node, depth: usize, lines: &mut Vec<String>) {
                 lines.push(p_txt);
             }
             "tbl" => {
-                for tr in ch.children().filter(|c| c.is_element() && c.tag_name().name() == "tr") {
+                // 行、格可能包在内容控件 <w:sdt>/<w:customXml> 里，不是 tbl/tr 的直接子元素：
+                // 和表格导入一样穿透查找（不进嵌套表格，嵌套表格在格子里递归处理）
+                let mut trs = Vec::new();
+                collect_word_elements(ch, "tr", true, &mut trs);
+                for tr in trs {
                     let mut row_cells = Vec::new();
-                    for tc in tr.children().filter(|c| c.is_element() && c.tag_name().name() == "tc") {
+                    let mut tcs = Vec::new();
+                    collect_word_elements(tr, "tc", true, &mut tcs);
+                    for tc in tcs {
                         let mut cell_lines = Vec::new();
                         collect_docx_blocks(tc, depth + 1, &mut cell_lines);
                         row_cells.push(cell_lines.join(" "));
@@ -105,7 +108,8 @@ fn collect_para_runs(node: Node, depth: usize, out: &mut String) {
                     }
                 }
             }
-            "del" => {}
+            // 修订里删掉的、挪走的原文不算（挪到的地方另有一份）
+            "del" | "moveFrom" => {}
             _ => collect_para_runs(ch, depth + 1, out),
         }
     }
@@ -283,6 +287,15 @@ mod tests {
     }
 
     #[test]
+    fn moved_text_is_read_once() {
+        let x = r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:moveFrom><w:r><w:t>甲</w:t></w:r></w:moveFrom><w:r><w:t>乙</w:t></w:r><w:moveTo><w:r><w:t>甲</w:t></w:r></w:moveTo></w:p>"#;
+        let d = roxmltree::Document::parse(x).unwrap();
+        let mut out = String::new();
+        collect_para_runs(d.root_element(), 0, &mut out);
+        assert_eq!(out, "乙甲");
+    }
+
+    #[test]
     fn extract_docx_paragraphs_and_tables() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -306,6 +319,42 @@ mod tests {
         }
         let got = extract_document_text(&buf.into_inner(), None).unwrap();
         assert_eq!(got, "通知标题\n姓名\t部门\n特此通知。");
+    }
+
+    #[test]
+    fn plain_text_that_starts_with_pk() {
+        let body = "PK赛通知\n周五下午三点";
+        assert_eq!(extract_document_text(body.as_bytes(), None).unwrap(), body);
+        assert_eq!(extract_document_text(&encoding_rs::GBK.encode(body).0, None).unwrap(), body);
+        assert_eq!(extract_document_text(b"PK", None).unwrap(), "PK");
+    }
+
+    #[test]
+    fn extract_docx_table_rows_inside_content_controls() {
+        // 行、格包在 <w:sdt><w:sdtContent> 里（重复节、下拉框内容控件常见），原来整行丢失
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>表头</w:t></w:r></w:p></w:tc></w:tr>
+      <w:sdt><w:sdtContent>
+        <w:tr>
+          <w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc>
+          <w:sdt><w:sdtContent><w:tc><w:p><w:r><w:t>乙</w:t></w:r></w:p></w:tc></w:sdtContent></w:sdt>
+        </w:tr>
+      </w:sdtContent></w:sdt>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            zw.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+            zw.write_all(xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let got = extract_document_text(&buf.into_inner(), None).unwrap();
+        assert_eq!(got, "表头\n甲\t乙");
     }
 
     #[test]

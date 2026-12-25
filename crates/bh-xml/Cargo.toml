@@ -1,0 +1,10 @@
+[package]
+name = "bh-xml"
+description = "解析 XML 之前先数一遍嵌套层数，太深的不交给递归的解析库"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+roxmltree = "0.20.0"

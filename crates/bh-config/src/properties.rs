@@ -1,4 +1,4 @@
-//! 解析（`java.util.Properties.load(InputStream)` 的规则）和 `model.DefaultConfig`。
+//! 解析（`java.util.Properties.load(InputStream)` 的规则）。
 //!
 //! `load(InputStream)` 按 ISO-8859-1 读字节，所以这里也按 Latin-1 解，不按 UTF-8：
 //! 文件里写了中文的值，标准 读到的就是乱码，Rust 读到同样的乱码，行为一致。
@@ -81,7 +81,20 @@ fn unescape(s: &str) -> String {
             Some('f') => out.push('\x0c'),
             Some('u') => {
                 let hex: String = it.by_ref().take(4).collect();
-                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                let code = u32::from_str_radix(&hex, 16).ok();
+                // 表情、生僻字拆成两个 `\uXXXX` 存的：读到前一半就看后面是不是接着后一半
+                let low = code.filter(|c| (0xD800..0xDC00).contains(c)).and_then(|_| {
+                    let next: String = it.clone().take(6).collect();
+                    u32::from_str_radix(next.strip_prefix("\\u")?, 16).ok().filter(|c| (0xDC00..0xE000).contains(c))
+                });
+                let ch = match (code, low) {
+                    (Some(hi), Some(lo)) => {
+                        it.by_ref().take(6).for_each(drop);
+                        char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                    }
+                    _ => code.and_then(char::from_u32),
+                };
+                match ch {
                     Some(ch) => out.push(ch),
                     None => out.push_str(&hex),
                 }
@@ -155,6 +168,12 @@ mod tests {
         assert_eq!(p["e"], "A\tz");
         assert_eq!(p["f"], "sp ace  ");
         assert_eq!(p["g"], "");
+        // 拆成两半存的表情、生僻字拼回来；只有一半的照旧原样留着
+        let p = parse("a=D:\\\\\\ud83d\\ude00图\nb=\\ud83d\\u0041\nc=\\ud842\\udfb7\nd=\\ud83d\n");
+        assert_eq!(p["a"], "D:\\😀图");
+        assert_eq!(p["b"], "d83dA");
+        assert_eq!(p["c"], "𠮷");
+        assert_eq!(p["d"], "d83d");
     }
 
     #[test]

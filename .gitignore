@@ -21,6 +21,13 @@ gfont.key
 .env
 .env.*
 /app/gcodeFonts/
+/app/ocr/
+/config/gcodeFonts/
+/config/ocr/
+/config/logs/
+*.gfont
+*.gfont.bak
+*.dll
 
 # Editor / OS / local tooling files
 .DS_Store

@@ -1,4 +1,4 @@
-//! 本地 HTTP 接口：路由、请求/返回的 JSON 格式和 原实现一致，
+//! 本地 HTTP 接口：路由、请求/返回的 JSON 格式和原实现一致，
 //! 外部脚本可以不改就对接。
 //!
 //! 文字框的新建、修改、批量排版（`/layout`）要排版：[`Doc`] 带上 [`Engine`]（字体目录、随机源、排版参数）时照 标准
@@ -38,6 +38,7 @@ pub const TAB_NAMES: [&str; 12] = [
 ];
 pub const EXCEL_TAB_INDEX: usize = 2;
 const MAX_UNDO_STEPS: usize = 50;
+const MAX_UNDO_BG_BYTES: usize = 100 << 20;
 const MAX_HTTP_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// `px / dpi * 25.4`，float 运算（默认 dpi = 96）。
@@ -122,7 +123,17 @@ pub type OpenHandler = Box<dyn FnMut(&mut Doc, &OpenRequest) -> Result<(), Strin
 /// 桌面宿主在 HTTP 监听层注册的无 `doc` 外层锁 `/open` 钩子：使宿主按固定锁序（如 `inner -> doc`）拿锁，彻底根除 AB-BA 死锁。
 pub type ExternalOpenHandler = Arc<dyn Fn(&OpenRequest) -> Result<(), String> + Send + Sync>;
 
-/// 一页文档。
+/// 底图（文件和不透明度）。
+type Bg = (Option<String>, Option<f32>);
+
+/// 撤销、重做的一步。
+struct Step {
+    items: Vec<Arc<Element>>,
+    /// 只有连底图一起换掉的那一步才带。
+    bg: Option<Bg>,
+}
+
+/// 一页文档（带页签状态与 50 步撤销/重做栈）。
 pub struct Doc {
     pub template: Template,
     /// 排版环境；`None` 时新建/改文字框、`/layout` 返回 501。
@@ -131,8 +142,8 @@ pub struct Doc {
     pub active_tab: usize,
     /// 文档变更版本号：每次修改元素、撤销/重做、切换页签或更新模板时递增，供桌面前端精确增量同步。
     pub revision: u64,
-    undo_stack: VecDeque<Vec<Element>>,
-    redo_stack: VecDeque<Vec<Element>>,
+    undo_stack: VecDeque<Step>,
+    redo_stack: VecDeque<Step>,
     open_handler: Option<OpenHandler>,
 }
 
@@ -301,22 +312,74 @@ impl Doc {
         !self.redo_stack.is_empty()
     }
 
-    /// 改动元素列表前压一次深拷贝快照（上限 50 步），并清空重做栈。
+    /// 现在的元素列表存成一份快照；和 `near` 里一样的元素共用同一份，不再拷贝。
+    /// 一页抄好的字、描好的图有几兆，每步都整份拷贝的话 50 步就是几百兆。
+    fn snap(items: &[Element], near: Option<&Vec<Arc<Element>>>) -> Vec<Arc<Element>> {
+        let near = near.map_or(&[][..], Vec::as_slice);
+        // 删掉、插入一个以后，后面的都错开一位：从头对一遍，再从尾对一遍
+        let off = near.len() as isize - items.len() as isize;
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let same = |j: isize| usize::try_from(j).ok().and_then(|j| near.get(j)).filter(|a| ***a == *e);
+                same(i as isize).or_else(|| same(i as isize + off)).cloned().unwrap_or_else(|| Arc::new(e.clone()))
+            })
+            .collect()
+    }
+
+    /// 换成 `next` 的内容，返回原来的快照。
+    fn swap_items(&mut self, next: Step) -> Step {
+        let items = Self::snap(&self.template.items, Some(&next.items));
+        self.template.items = next.items.into_iter().map(Arc::unwrap_or_clone).collect();
+        let t = &mut self.template;
+        let bg = next.bg.map(|(img, a)| (std::mem::replace(&mut t.bg_image, img), std::mem::replace(&mut t.bg_alpha, a)));
+        Step { items, bg }
+    }
+
+    /// 改动元素列表前压一次快照（上限 50 步），并清空重做栈。
     pub fn push_undo(&mut self) {
-        self.undo_stack.push_front(self.template.items.clone());
+        self.push_step(None);
+    }
+
+    /// 连底图一起换掉之前压快照：撤销时底图也回来。只改元素时用 [`push_undo`](Self::push_undo)，不带底图。
+    pub fn push_undo_with_bg(&mut self) {
+        self.push_step(Some((self.template.bg_image.clone(), self.template.bg_alpha)));
+    }
+
+    fn push_step(&mut self, bg: Option<Bg>) {
+        let items = Self::snap(&self.template.items, self.undo_stack.front().map(|s| &s.items));
+        self.undo_stack.push_front(Step { items, bg });
         self.redo_stack.clear();
-        while self.undo_stack.len() > MAX_UNDO_STEPS {
+        // 底图一张就有几兆：加起来太大就丢最早的几步，一路扫几十页也不会把内存吃光
+        let heavy = |q: &VecDeque<Step>| q.iter().filter_map(|s| s.bg.as_ref()?.0.as_ref()).map(String::len).sum::<usize>() > MAX_UNDO_BG_BYTES;
+        while self.undo_stack.len() > MAX_UNDO_STEPS || self.undo_stack.len() > 1 && heavy(&self.undo_stack) {
             self.undo_stack.pop_back();
         }
         self.bump_revision();
     }
 
-    /// 撤销一步（）；成功返回 `true`。
+    /// 清空撤销栈和重做栈（换了一份新模板以后调用：再撤销不该回到旧元素配新纸张的混合状态）。
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.bump_revision();
+    }
+
+    /// 换掉第 `i` 个元素，分组号跟着旧元素走（编辑、缩放都会重建元素，不能把它丢出组）。
+    pub fn put_item(&mut self, i: usize, mut el: Element) {
+        if let Some(g) = self.template.items[i].extra.get("group") {
+            el.extra.insert("group".into(), g.clone());
+        }
+        self.template.items[i] = el;
+    }
+
+    /// 撤销一步；成功返回 `true`。
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop_front() else {
             return false;
         };
-        let cur = std::mem::replace(&mut self.template.items, prev);
+        let cur = self.swap_items(prev);
         self.redo_stack.push_front(cur);
         while self.redo_stack.len() > MAX_UNDO_STEPS {
             self.redo_stack.pop_back();
@@ -330,7 +393,7 @@ impl Doc {
         let Some(next) = self.redo_stack.pop_front() else {
             return false;
         };
-        let cur = std::mem::replace(&mut self.template.items, next);
+        let cur = self.swap_items(next);
         self.undo_stack.push_front(cur);
         while self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.pop_back();
@@ -451,6 +514,7 @@ impl Doc {
         }
         let dpi = self.dpi();
         let opt_locked = el.extra.get("locked").and_then(Value::as_bool).filter(|&b| b);
+        let opt_group = el.extra.get("group").and_then(Value::as_i64);
         let opt_write_text = el.extra.get("writeText").and_then(Value::as_bool).filter(|&b| b);
         let opt_red_only = el.extra.get("redOnly").and_then(Value::as_bool);
         let opt_max_width_mm = el
@@ -640,6 +704,11 @@ impl Doc {
                 clean.insert("height".into(), json!(h_px));
                 clean.insert("latex".into(), json!(latex));
                 clean.insert("sizeMm".into(), json!(size_mm));
+                for k in ["hand", "handFont", "wobble"] {
+                    if let Some(v) = el.extra.get(k) {
+                        clean.insert(k.into(), v.clone());
+                    }
+                }
                 el.extra = clean;
             }
             ElementKind::Sheet => {
@@ -684,10 +753,13 @@ impl Doc {
 
                 #[derive(Clone, Copy)]
                 struct Rng { fc: usize, lc: usize, fr: usize, lr: usize }
-                let ranges: Vec<Rng> = el
-                    .extra
-                    .get("cellRange")
-                    .and_then(Value::as_array)
+                let cells = ncol * nrow;
+                // 合并块不会比格子还多：多出来的条目一定是重复或互相压着的，直接拒绝（以前条数不限，下面的计算是格子数 × 条数，持着文档锁算很久）
+                let raw_ranges = el.extra.get("cellRange").and_then(Value::as_array);
+                if raw_ranges.is_some_and(|a| a.len() > cells.max(1)) {
+                    return Err("too many cellRange entries (more than cells)".into());
+                }
+                let ranges: Vec<Rng> = raw_ranges
                     .into_iter()
                     .flatten()
                     .map(|r| {
@@ -717,9 +789,28 @@ impl Doc {
                         }
                     }
                 }
+                // 先建「格子 → 所在合并块」的表（同一格落在几块里时取最前面那块，和逐条查找一样）。
+                // 只填格子范围内的部分；合并块正常不重叠，总共要填的格子数超过格子总数的 4 倍就说明压得一塌糊涂，后面的块不再填
+                let mut owner: Vec<Option<u32>> = vec![None; cells];
+                let mut budget = cells.saturating_mul(4);
+                // 没有格子（0 行或 0 列）时什么都不填，免得下标越界
+                'fill: for (ri, m) in ranges.iter().enumerate().filter(|_| cells > 0) {
+                    for c in m.fc..=m.lc.min(ncol.saturating_sub(1)) {
+                        for r in m.fr..=m.lr.min(nrow.saturating_sub(1)) {
+                            if budget == 0 {
+                                break 'fill;
+                            }
+                            budget -= 1;
+                            let slot = &mut owner[c * nrow + r];
+                            if slot.is_none() {
+                                *slot = Some(ri as u32);
+                            }
+                        }
+                    }
+                }
                 for col in 0..ncol {
                     for row in 0..nrow {
-                        let m = ranges.iter().copied().find(|m| col >= m.fc && col <= m.lc && row >= m.fr && row <= m.lr);
+                        let m = owner[col * nrow + row].map(|ri| ranges[ri as usize]);
                         let (ac, ar) = m.map_or((col, row), |m| (m.fc, m.fr));
                         let has_text = data.get(ar).and_then(|r| r.get(ac)).and_then(|v| v.as_ref()).is_some();
                         if has_text && ac < ncol && ar < nrow {
@@ -784,6 +875,9 @@ impl Doc {
 
         if opt_locked.is_some() {
             el.extra.insert("locked".into(), json!(true));
+        }
+        if let Some(g) = opt_group {
+            el.extra.insert("group".into(), json!(g));
         }
         el.page_info = serde_json::to_value(&pi).ok();
         Ok(el)
@@ -939,9 +1033,13 @@ impl Doc {
                         Ok(r) => r,
                         Err(e) => return err(400, format!("渲染 PDF 失败：{e}")),
                     };
+                    let png = match rendered.png() {
+                        Ok(b) => b,
+                        Err(e) => return err(400, e.to_string()),
+                    };
                     use base64::Engine as _;
                     // 直接保存全彩 RGB PNG 字节，保留 PDF 底图上的纯红定位锚点像素供表格自动对齐识别
-                    self.template.bg_image = Some(base64::engine::general_purpose::STANDARD.encode(&rendered.png_bytes));
+                    self.template.bg_image = Some(base64::engine::general_purpose::STANDARD.encode(png));
                     if self.template.bg_alpha.is_none() {
                         self.template.bg_alpha = Some(0.45);
                     }
@@ -1536,13 +1634,79 @@ impl Doc {
                     }
                 };
                 self.push_undo();
-                self.template.items[id] = updated;
+                self.put_item(id, updated);
                 let s = self.summary(Some(id), &self.template.items[id]);
                 ok(json!({ "ok": true, "box": s }))
             }
             _ => err(405, "use GET, PUT or DELETE"),
         }
     }
+}
+
+/// 主机名是不是本机回环（`127.0.0.1`、`localhost`、`[::1]`），`host` 不带端口。
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+/// 拦住浏览器里别的网页发来的请求。接口只绑本机，但浏览器里随便一个网页都能往 `127.0.0.1:8899` 发请求
+/// （`<img src>`、`fetch(..., {mode:"no-cors"})`、表单提交，或者用 DNS 重绑定把自己的域名指到 127.0.0.1），
+/// 不拦的话就能清空画布、整页替换、打开任意文件。外部脚本不带这些头，照常能用：
+/// - `Host` 必须是 `127.0.0.1:端口` / `localhost:端口`（没有 `Host` 头的本地工具也放行）——挡 DNS 重绑定；
+/// - 带非空 `Origin`（包括 `"null"`）一律拒绝——浏览器跨站的 POST/PUT/DELETE、fetch 都会带；
+/// - `Sec-Fetch-Site` 不是 `none`（地址栏直接敲）/ `same-origin` 的拒绝——新浏览器连 `<img>` 这类 GET 也会带；
+/// - `Referer` 指向别的网站的拒绝——给不发 `Sec-Fetch-*` 的老浏览器兜底。
+///
+/// 没改成「修改类操作只收 POST」：README 写的就是 `GET /tab?i=N`，原实现验收脚本也用 `GET /addElement`，改了外部脚本就断了。
+/// 返回 `Some(403 回复)` 表示要拒绝。`port` 是监听端口，拿不到时只核对主机名。
+pub fn reject_foreign_request<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>, port: Option<u16>) -> Option<Reply> {
+    for (name, value) in headers {
+        let v = value.trim();
+        if name.eq_ignore_ascii_case("host") {
+            let (h, p) = match v.rsplit_once(':') {
+                // `[::1]` 里也有冒号：只有冒号后面全是数字才当端口
+                Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse::<u16>().ok()),
+                _ => (v, Some(80)),
+            };
+            let port_ok = match port {
+                Some(want) => p == Some(want),
+                None => true,
+            };
+            if !is_loopback_host(h) || !port_ok {
+                return Some(err(403, format!("rejected Host header: {v}")));
+            }
+        } else if name.eq_ignore_ascii_case("origin") {
+            if !v.is_empty() {
+                return Some(err(403, "cross-origin requests from browsers are not allowed"));
+            }
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            if !v.is_empty() && !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("same-origin") {
+                return Some(err(403, "cross-site requests from browsers are not allowed"));
+            }
+        } else if name.eq_ignore_ascii_case("referer") && !v.is_empty() {
+            let rest = v.split_once("://").map_or(v, |(_, r)| r);
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let host = match host.rsplit_once(':') {
+                Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+                _ => host,
+            };
+            if !is_loopback_host(host) {
+                return Some(err(403, "requests referred by other sites are not allowed"));
+            }
+        }
+    }
+    None
+}
+
+/// 拿着文档锁处理一个请求。处理时 panic 了锁会中毒，以后每个请求都只能回 500：这里接住 panic、
+/// 解除中毒标记，这次回 500，以后的请求照常处理。之前别处 panic 留下的中毒锁也照样拿来用（界面那边看到的也是这份数据）。
+fn handle_locked(doc: &Mutex<Doc>, method: &str, url: &str, body: &str) -> Reply {
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut d = doc.lock().unwrap_or_else(|p| p.into_inner());
+        d.handle(method, url, body)
+    }));
+    doc.clear_poison();
+    run.unwrap_or_else(|_| err(500, "internal error while handling request"))
 }
 
 /// 在已绑定的 `TcpListener` 上运行 HTTP 服务（阻塞当前线程，避免二次绑定竞态，支持并发短连接与截断请求体拦截）。
@@ -1560,6 +1724,7 @@ pub fn serve_listener_with_open(
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let addr = listener.local_addr().ok();
+    let port = addr.map(|a| a.port());
     let server = tiny_http::Server::from_listener(listener, None).map_err(std::io::Error::other)?;
     if let Some(a) = addr {
         eprintln!("HTTP API on http://{a}/ping");
@@ -1569,6 +1734,14 @@ pub fn serve_listener_with_open(
         let ct_hdr = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).expect("固定头");
         let close_hdr = tiny_http::Header::from_bytes(&b"Connection"[..], &b"close"[..]).expect("固定头");
 
+        if let Some(reply) = reject_foreign_request(req.headers().iter().map(|h| (h.field.as_str().as_str(), h.value.as_str())), port) {
+            let resp = tiny_http::Response::from_string(reply.body.to_string())
+                .with_status_code(reply.status)
+                .with_header(ct_hdr)
+                .with_header(close_hdr);
+            let _ = req.respond(resp);
+            continue;
+        }
         let expected_len = req.body_length();
         if expected_len.is_some_and(|len| len as u64 > MAX_HTTP_BODY_BYTES) {
             let reply = err(413, "request body exceeds 32 MiB limit");
@@ -1632,16 +1805,16 @@ pub fn serve_listener_with_open(
                                             ok(json!({ "ok": true, "path": open_req.path, "process": open_req.process }))
                                         }
                                         Ok(Err(msg)) => err(400, msg),
-                                        Err(_) => err(500, "external open handler panicked"),
+                                        Err(_) => {
+                                            doc_ref.clear_poison();
+                                            err(500, "external open handler panicked")
+                                        }
                                     }
                                 }
                                 Err(err_rep) => err_rep,
                             }
                         } else {
-                            doc_ref
-                                .lock()
-                                .map(|mut d| d.handle(&method_upper, &raw_url, &body))
-                                .unwrap_or_else(|_| err(500, "doc lock poisoned"))
+                            handle_locked(&doc_ref, &method_upper, &raw_url, &body)
                         };
                         (rep, false)
                     }
@@ -1822,5 +1995,115 @@ mod tests {
         assert_eq!(r2.body["kind"], "rect");
         assert_eq!(r2.body["elements"], 1);
         assert_eq!(d.handle("GET", "/box/0", "").body["name"], "rect2");
+    }
+
+    #[test]
+    fn foreign_browser_requests_are_rejected() {
+        let rej = |h: &[(&str, &str)]| reject_foreign_request(h.iter().copied(), Some(8899)).map(|r| r.status);
+        // 本地脚本：没有 Host 或 Host 是本机
+        assert_eq!(rej(&[]), None);
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899")]), None);
+        assert_eq!(rej(&[("host", "LOCALHOST:8899"), ("User-Agent", "curl/8")]), None);
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Sec-Fetch-Site", "none")]), None, "地址栏直接敲");
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Referer", "http://127.0.0.1:8899/ping")]), None);
+        // DNS 重绑定、端口不对
+        assert_eq!(rej(&[("Host", "evil.example:8899")]), Some(403));
+        assert_eq!(rej(&[("Host", "127.0.0.1:9000")]), Some(403));
+        assert_eq!(rej(&[("Host", "127.0.0.1")]), Some(403));
+        // 浏览器跨站
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Origin", "https://evil.example")]), Some(403));
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Origin", "null")]), Some(403));
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Sec-Fetch-Site", "cross-site")]), Some(403));
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Referer", "https://evil.example/a?b")]), Some(403));
+        assert_eq!(rej(&[("Host", "127.0.0.1:8899"), ("Referer", "http://127.0.0.1.evil.example/")]), Some(403));
+    }
+
+    fn http(port: u16, raw: &str) -> String {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn server_rejects_origin_and_keeps_local_tools_working() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let doc = Arc::new(Mutex::new(Doc::default()));
+        let d2 = Arc::clone(&doc);
+        std::thread::spawn(move || serve_listener(listener, d2));
+        let body = format!("[{}]", rect());
+        // 网页的 no-cors fetch：带 Origin，必须拦住，画布不变
+        let r = http(port, &format!("POST /elements HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        // <img src> 的 GET：新浏览器带 Sec-Fetch-Site
+        let r = http(port, &format!("GET /addElement?kind=rect HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert_eq!(doc.lock().unwrap().template.items.len(), 0);
+        // 本地脚本照常
+        let r = http(port, &format!("POST /elements HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let r = http(port, &format!("GET /tab?i=2 HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 200"), "README 里写的 GET /tab 要能用：{r}");
+        assert_eq!(doc.lock().unwrap().template.items.len(), 1);
+    }
+
+    #[test]
+    fn poisoned_doc_lock_recovers() {
+        let doc = Arc::new(Mutex::new(Doc::default()));
+        let d2 = Arc::clone(&doc);
+        let _ = std::thread::spawn(move || {
+            let _g = d2.lock().unwrap();
+            panic!("故意让锁中毒");
+        })
+        .join();
+        assert!(doc.is_poisoned());
+        let r = handle_locked(&doc, "GET", "/ping", "");
+        assert_eq!(r.status, 200);
+        assert!(!doc.is_poisoned(), "处理完要解除中毒，后面的请求不再一直 500");
+    }
+
+    #[test]
+    fn sheet_cell_range_is_bounded_and_merges_still_apply() {
+        let sheet = |ranges: Value| {
+            json!({
+                "type": "sheet", "name": "表", "x": 0, "y": 0, "rotation": 0,
+                "col": 3, "row": 2, "cellWidth": [50, 50, 100], "cellHeight": [30, 30],
+                "data": [["甲", null, "乙"], [null, null, null]],
+                "cellRange": ranges,
+            })
+        };
+        let mut d = Doc::default();
+        // 合并块比格子还多：拒绝
+        let many: Vec<Value> = (0..7).map(|_| json!({"firstCol": 0, "lastCol": 2, "firstRow": 0, "lastRow": 1})).collect();
+        let r = d.handle("POST", "/elements", &json!([sheet(Value::Array(many))]).to_string());
+        assert_eq!(r.status, 400, "{}", r.body);
+        // 正常合并：左上 2×2 合并，(0,0) 那格的纸宽是两列之和
+        let r = d.handle("POST", "/elements", &json!([sheet(json!([{"firstCol": 0, "lastCol": 1, "firstRow": 0, "lastRow": 1}]))]).to_string());
+        assert_eq!(r.status, 200, "{}", r.body);
+        let el = &d.template.items[0];
+        let w00 = el.extra["infos"][0][0]["pageWidth"].as_f64().unwrap();
+        let w20 = el.extra["infos"][2][0]["pageWidth"].as_f64().unwrap();
+        assert!((w00 - px2mm(100.0, 96) as f64).abs() < 1e-3, "{w00}");
+        assert!((w20 - px2mm(100.0, 96) as f64).abs() < 1e-3, "{w20}");
+        // 越界的合并块不会越界访问
+        let r = d.handle("POST", "/elements", &json!([sheet(json!([{"firstCol": 60000, "lastCol": 65535, "firstRow": 0, "lastRow": 65535}]))]).to_string());
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+
+    #[test]
+    fn clear_history_drops_undo_and_redo() {
+        let mut d = Doc::default();
+        assert_eq!(d.handle("POST", "/boxes", rect()).status, 200);
+        assert_eq!(d.handle("POST", "/boxes", rect()).status, 200);
+        assert_eq!(d.handle("POST", "/undo", "").status, 200);
+        assert!(d.can_undo() && d.can_redo());
+        let rev = d.revision;
+        d.clear_history();
+        assert!(!d.can_undo() && !d.can_redo());
+        assert!(d.revision != rev);
     }
 }

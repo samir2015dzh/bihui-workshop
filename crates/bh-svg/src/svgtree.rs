@@ -9,8 +9,9 @@
 
 use crate::affine::{to_radians, Affine};
 use crate::numparse::{java_trim, parse_float, parse_length, Length, Scanner};
+use std::collections::HashMap;
 
-/// 路径数据命令（`n.M_u` 存的是绝对坐标）。
+/// 路径数据命令。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     Move(f32, f32),
@@ -23,22 +24,26 @@ pub enum Cmd {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// `<svg>`（`n.ad`）
+    /// `<svg>`
     Svg { width: Option<Length>, height: Option<Length>, view_box: Option<[f32; 4]> },
-    /// `<g>`、`<a>`、`<clipPath>`、`<switch>`（`n.D_u` 的子类）
+    /// `<g>`、`<a>`、`<switch>`
     Group,
-    /// `<defs>`（`n.y`，也是 `D_u`，但遍历时整个跳过；被 `<use>` 引用时照样展开）
+    /// `<defs>`、`<clipPath>`（裁剪框只是定义，不写出来）
     Defs,
-    /// `<use>`（`n.aC_u`）
-    Use { href: Option<String> },
-    /// `<text>`（`n.au`）。`<text>` 在解析前已经被 `SvgTextPath` 换成 `<path>`，正常走不到这里。
+    /// `<use>`。x/y 按规范是在 transform 之后再平移一次；width/height 只在引用
+    /// `<symbol>` 时用来把 viewBox 缩放进去。
+    Use { href: Option<String>, x: Option<Length>, y: Option<Length>, width: Option<Length>, height: Option<Length> },
+    /// `<symbol>`：平时不画，只在被 `<use>` 引用时按组展开（带 viewBox 的话按 use 的宽高缩放）。
+    Symbol { view_box: Option<[f32; 4]>, preserve_none: bool },
+    /// `<text>`。`<text>` 在解析前已经被 `SvgTextPath` 换成 `<path>`，正常走不到这里。
     Text,
     Path(Option<Vec<Cmd>>),
-    Rect { x: Option<Length>, y: Option<Length>, w: Option<Length>, h: Option<Length> },
+    /// `r` 是圆角半径 `[rx, ry]`。
+    Rect { x: Option<Length>, y: Option<Length>, w: Option<Length>, h: Option<Length>, r: [Option<Length>; 2] },
     Circle { cx: Option<Length>, cy: Option<Length>, r: Option<Length> },
     Ellipse { cx: Option<Length>, cy: Option<Length>, rx: Option<Length>, ry: Option<Length> },
     Line { x1: Option<Length>, y1: Option<Length>, x2: Option<Length>, y2: Option<Length> },
-    Poly(Option<Vec<f32>>),
+    Poly { pts: Option<Vec<f32>>, closed: bool },
     /// 其它认识的元素（symbol、marker、mask、pattern、image、渐变……）：不出路径，
     /// 是容器的话子元素也不画，但按 id 查找时照样会被搜到。
     Other { container: bool },
@@ -49,6 +54,14 @@ pub struct Node {
     pub kind: Kind,
     pub id: Option<String>,
     pub transform: Option<Affine>,
+    /// `display: none`。
+    pub hidden: bool,
+    /// 自己写了 `visibility` 的：看不看得见。
+    pub visible: Option<bool>,
+    /// 自己写了 `fill`、`stroke` 的：有没有颜色（`none`、`transparent` 是没有）。
+    pub paint: [Option<bool>; 2],
+    /// 嵌套 `<svg>` 的 x、y。
+    pub at: [Length; 2],
     pub parent: Option<usize>,
     pub children: Vec<usize>,
 }
@@ -57,41 +70,50 @@ pub struct Node {
 pub struct Document {
     pub nodes: Vec<Node>,
     pub root: Option<usize>,
+    /// id → 第一个带这个 id 的元素。解析完建一次，`<use>` 多的文件不用每次全树搜索。
+    pub ids: HashMap<String, usize>,
+    /// 样式表里有认不全的 `fill`、`stroke` 规则：说不准哪些图形没有颜色。
+    pub paint_unsure: bool,
 }
 
 impl Document {
     pub fn is_container(&self, i: usize) -> bool {
         matches!(
             self.nodes[i].kind,
-            Kind::Svg { .. } | Kind::Group | Kind::Defs | Kind::Use { .. } | Kind::Text | Kind::Other { container: true }
+            Kind::Svg { .. }
+                | Kind::Group
+                | Kind::Defs
+                | Kind::Use { .. }
+                | Kind::Symbol { .. }
+                | Kind::Text
+                | Kind::Other { container: true }
         )
     }
 
-    /// `r.c(String)`：按 id 找元素（根本身，或深度优先先序第一个）。
+    /// 按 id 找元素（根本身，或深度优先先序第一个）。
+    ///
+    /// 节点是按文档顺序（也就是深度优先先序）压进 `nodes` 的，所以「先序第一个」就是下标最小的那个；
+    /// 解析完用 [`Document::build_ids`] 建好表，这里直接查表。
     pub fn find_id(&self, id: &str) -> Option<usize> {
-        let root = self.root?;
+        self.root?;
         if id.is_empty() {
             return None;
         }
-        if self.nodes[root].id.as_deref() == Some(id) {
-            return Some(root);
+        if self.ids.is_empty() && !self.nodes.is_empty() {
+            // 手工拼出来、没建表的文档：退回顺序查找，语义一样
+            return self.nodes.iter().position(|n| n.id.as_deref() == Some(id));
         }
-        self.search(root, id)
+        self.ids.get(id).copied()
     }
 
-    fn search(&self, root_idx: usize, id: &str) -> Option<usize> {
-        let mut stack = vec![root_idx];
-        while let Some(n) = stack.pop() {
-            if self.nodes[n].id.as_deref() == Some(id) {
-                return Some(n);
-            }
-            for &c in self.nodes[n].children.iter().rev() {
-                if self.is_container(c) || self.nodes[c].id.as_deref() == Some(id) {
-                    stack.push(c);
-                }
+    /// 建 id 表；同一个 id 出现多次时保留第一个（和原来的深度优先查找一致）。
+    pub fn build_ids(&mut self) {
+        self.ids.clear();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if let Some(id) = &n.id {
+                self.ids.entry(id.clone()).or_insert(i);
             }
         }
-        None
     }
 }
 
@@ -179,10 +201,11 @@ fn raw_name(src: &str, start: usize) -> &str {
     &s[..end]
 }
 
-/// 属性（原名，值）。roxmltree 不给命名空间声明，标准 那边它们也不起作用。
+/// 属性（原名，值）。roxmltree 不给命名空间声明，原实现那边它们也不起作用。空着的（`width=""`）当没写。
 fn attributes<'a>(src: &'a str, node: roxmltree::Node<'a, 'a>) -> Vec<(&'a str, &'a str)> {
     node.attributes()
         .map(|a| (raw_name(src, a.range().start), a.value()))
+        .filter(|a| !java_trim(a.1).is_empty())
         .collect()
 }
 
@@ -205,14 +228,21 @@ struct Builder<'s> {
     current: Option<usize>,
     xml_depth: usize,
     tree_depth: usize,
+    css: crate::css::Css,
+    /// 正在加的元素的 `hidden`、`visible`、`at`、`paint`。
+    look: (bool, Option<bool>, [Length; 2], [Option<bool>; 2]),
 }
 
+const ZERO: Length = Length { value: 0.0, unit: crate::numparse::Unit::Px };
+
 pub fn parse(src: &str) -> Result<Document, ParseError> {
-    let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let xml = roxmltree::Document::parse_with_options(src, opts).map_err(|e| ParseError(format!("SVG parse error: {e}")))?;
-    let mut b = Builder { src, doc: Document::default(), current: None, xml_depth: 0, tree_depth: 0 };
+    let xml = bh_xml::parse(src).map_err(|e| ParseError(format!("SVG parse error: {e}")))?;
+    let mut b = Builder { src, doc: Document::default(), current: None, xml_depth: 0, tree_depth: 0, css: crate::css::Css::parse(src), look: (false, None, [ZERO; 2], [None; 2]) };
     b.element(xml.root_element())?;
-    Ok(b.doc)
+    let mut doc = b.doc;
+    doc.paint_unsure = b.css.unsure();
+    doc.build_ids();
+    Ok(doc)
 }
 
 impl<'s> Builder<'s> {
@@ -224,7 +254,7 @@ impl<'s> Builder<'s> {
             return err("SVG node count exceeds limit");
         }
         let idx = self.doc.nodes.len();
-        self.doc.nodes.push(Node { kind, id, transform, parent: self.current, children: Vec::new() });
+        self.doc.nodes.push(Node { kind, id, transform, hidden: self.look.0, visible: self.look.1, at: self.look.2, paint: self.look.3, parent: self.current, children: Vec::new() });
         match self.current {
             Some(p) => self.doc.nodes[p].children.push(idx),
             None => {
@@ -262,6 +292,10 @@ impl<'s> Builder<'s> {
             return err("Invalid document. Root element must be <svg>");
         }
         let id = element_id(&attrs)?;
+        let get = |k: &str| attrs.iter().find(|a| a.0 == k).map(|a| a.1);
+        let decl = |k: &str| self.css.value(name, get, k);
+        let paint = |k: &str| decl(k).filter(|v| v != "inherit").map(|v| v != "none" && v != "transparent");
+        self.look = (decl("display").as_deref() == Some("none"), decl("visibility").filter(|v| v != "inherit").map(|v| v == "visible"), [ZERO; 2], [paint("fill"), paint("stroke")]);
         // 变换：所有实现 E_u 的元素
         let has_transform = !matches!(
             el,
@@ -305,23 +339,22 @@ impl<'s> Builder<'s> {
                             }
                             width = Some(l);
                         }
-                        "x" | "y" => {
-                            parse_length(v).map_err(ParseError)?;
-                        }
+                        "x" | "y" => self.look.2[usize::from(k == "y")] = parse_length(v).map_err(ParseError)?,
                         "viewBox" => view_box = Some(parse_view_box(v)?),
                         _ => {}
                     }
                 }
                 self.add(Kind::Svg { width, height, view_box }, id, None, true)?;
             }
-            El::A | El::G | El::ClipPath | El::Switch => {
+            El::A | El::G | El::Switch => {
                 self.add(Kind::Group, id, transform, true)?;
             }
-            El::Defs => {
+            El::Defs | El::ClipPath => {
                 self.add(Kind::Defs, id, transform, true)?;
             }
             El::Use => {
                 let mut href = None;
+                let (mut ux, mut uy, mut uw, mut uh) = (None, None, None, None);
                 for &(k, v) in &attrs {
                     let v = java_trim(v);
                     let local = match k.find(':') {
@@ -335,14 +368,18 @@ impl<'s> Builder<'s> {
                             if l.value < 0.0 {
                                 return err("Invalid <use> element. width/height cannot be negative");
                             }
+                            if local == "width" {
+                                uw = Some(l);
+                            } else {
+                                uh = Some(l);
+                            }
                         }
-                        "x" | "y" => {
-                            parse_length(v).map_err(ParseError)?;
-                        }
+                        "x" => ux = Some(parse_length(v).map_err(ParseError)?),
+                        "y" => uy = Some(parse_length(v).map_err(ParseError)?),
                         _ => {}
                     }
                 }
-                self.add(Kind::Use { href }, id, transform, true)?;
+                self.add(Kind::Use { href, x: ux, y: uy, width: uw, height: uh }, id, transform, true)?;
             }
             El::Text => {
                 self.add(Kind::Text, id, transform, true)?;
@@ -364,24 +401,20 @@ impl<'s> Builder<'s> {
                 self.add(Kind::Path(d), id, transform, false)?;
             }
             El::Rect => {
-                let (mut x, mut y, mut w, mut h) = (None, None, None, None);
+                let (mut x, mut y, mut w, mut h, mut r) = (None, None, None, None, [None, None]);
                 for &(k, v) in &attrs {
                     let v = java_trim(v);
                     match k {
                         "height" => h = Some(nonneg(v, "rect", "height")?),
                         "width" => w = Some(nonneg(v, "rect", "width")?),
-                        "rx" => {
-                            nonneg(v, "rect", "rx")?;
-                        }
-                        "ry" => {
-                            nonneg(v, "rect", "ry")?;
-                        }
+                        // `auto` 等于没写：跟另一个方向一样
+                        "rx" | "ry" if v != "auto" => r[(k == "ry") as usize] = Some(nonneg(v, "rect", k)?),
                         "x" => x = Some(parse_length(v).map_err(ParseError)?),
                         "y" => y = Some(parse_length(v).map_err(ParseError)?),
                         _ => {}
                     }
                 }
-                self.add(Kind::Rect { x, y, w, h }, id, transform, false)?;
+                self.add(Kind::Rect { x, y, w, h, r }, id, transform, false)?;
             }
             El::Circle => {
                 let (mut cx, mut cy, mut r) = (None, None, None);
@@ -429,10 +462,22 @@ impl<'s> Builder<'s> {
                 let mut pts = None;
                 for &(k, v) in &attrs {
                     if k == "points" {
-                        pts = Some(parse_points(v, what)?);
+                        pts = Some(parse_points(v, what)?).filter(|p| !p.is_empty());
                     }
                 }
-                self.add(Kind::Poly(pts), id, transform, false)?;
+                self.add(Kind::Poly { pts, closed: el == El::Polygon }, id, transform, false)?;
+            }
+            El::Symbol => {
+                let mut view_box = None;
+                let mut preserve_none = false;
+                for &(k, v) in &attrs {
+                    match k {
+                        "viewBox" => view_box = Some(parse_view_box(java_trim(v))?),
+                        "preserveAspectRatio" => preserve_none = java_trim(v).starts_with("none"),
+                        _ => {}
+                    }
+                }
+                self.add(Kind::Symbol { view_box, preserve_none }, id, None, true)?;
             }
             El::Image
             | El::LinearGradient
@@ -442,7 +487,6 @@ impl<'s> Builder<'s> {
             | El::RadialGradient
             | El::SolidColor
             | El::Stop
-            | El::Symbol
             | El::TextPath
             | El::Tspan
             | El::View => {
@@ -456,10 +500,12 @@ impl<'s> Builder<'s> {
         for c in node.children().filter(|c| c.is_element()) {
             self.element(c)?;
         }
-        // endElement：这些出栈；`<a>` 原版漏了出栈，照抄
+        // endElement：这些出栈。`<a>` 原实现漏了出栈（后面的兄弟元素全成了它的子元素，
+        // `<a transform=…>` 的变换会错套到后面所有图形上），这里补上。
         let pops = matches!(
             el,
             El::Svg
+                | El::A
                 | El::ClipPath
                 | El::Defs
                 | El::G
@@ -643,13 +689,11 @@ pub fn parse_transform(v: &str) -> Result<Affine, ParseError> {
                 if a.is_nan() || !s.consume(b')') {
                     return Err(bad());
                 }
-                // 原版先 tan 一次传进 j.a.e()，那里又 tan(toRadians(..)) 一次，照抄
-                let t = to_radians(a as f64).tan() as f32;
-                let (sx, sy) = if name == "skewX" { (t, 0.0f32) } else { (0.0f32, t) };
-                m.concatenate(&Affine::shear_instance(
-                    to_radians(sx as f64).tan(),
-                    to_radians(sy as f64).tan(),
-                ));
+                // 剪切系数就是 tan(角度)。原实现先 tan 一次传进 j.a.e()，那里又 tan(toRadians(..))
+                // 一次，skewX(20) 实际只斜了约 0.36°；这里只做一次。
+                let t = to_radians(a as f64).tan();
+                let (sx, sy) = if name == "skewX" { (t, 0.0) } else { (0.0, t) };
+                m.concatenate(&Affine::shear_instance(sx, sy));
             }
             other => return err(format!("Invalid transform list fn: {other})")),
         }
@@ -695,7 +739,8 @@ pub fn parse_path_data(v: &str) -> Vec<Cmd> {
                         (ex, s.checked_float(ex))
                     }
                 };
-                if ey.is_nan() || rx < 0.0 || ry < 0.0 {
+                // 负半径按规范取绝对值（arc_to 里会取），不再让整段路径到这里就断掉
+                if ey.is_nan() {
                     break;
                 }
                 if cmd == b'a' {
@@ -741,7 +786,9 @@ pub fn parse_path_data(v: &str) -> Vec<Cmd> {
                     nx += x;
                 }
                 out.push(Cmd::Line(nx, y));
+                // 直线后面的 `S`、`T` 从当前点起弯：控制点两个坐标都要跟过来（原实现只跟了一个）
                 cx = nx;
+                cy = y;
                 x = nx;
             }
             b'L' | b'l' => {
@@ -848,6 +895,7 @@ pub fn parse_path_data(v: &str) -> Vec<Cmd> {
                     ny += y;
                 }
                 out.push(Cmd::Line(x, ny));
+                cx = x;
                 cy = ny;
                 y = ny;
             }

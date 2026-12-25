@@ -35,7 +35,13 @@ pub struct Template {
 }
 
 impl Template {
-    /// 剥离可选的 `data:image/...;base64,` 前缀，返回与 完全兼容的纯 Base64 字符串。
+    /// 从模板文件的文本读出模板；开头的 UTF-8 BOM 去掉（记事本另存为 UTF-8 会加上，serde_json 不认，整份就打不开了）。
+    /// 读模板文件请都走这里。
+    pub fn from_json_str(text: &str) -> Result<Template, serde_json::Error> {
+        serde_json::from_str(crate::strip_bom(text))
+    }
+
+    /// 剥离可选的 `data:image/...;base64,` 前缀，返回纯 Base64 字符串。
     pub fn clean_bg_base64(raw: &str) -> String {
         let trimmed = raw.trim();
         if let Some((_, b64)) = trimmed.split_once(";base64,") {
@@ -59,6 +65,35 @@ impl Template {
     }
 }
 
+/// 数字字段宽松地读：数字照收（非有限的当 0），能解析成数字的字符串也收，其余（null、对象……）当 0。
+fn lenient_f64(v: &Value) -> Option<f64> {
+    let f = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    f.is_finite().then_some(f)
+}
+
+fn de_lenient_f64<'de, D: serde::Deserializer<'de>>(de: D) -> Result<f64, D::Error> {
+    Ok(lenient_f64(&Value::deserialize(de)?).unwrap_or(0.0))
+}
+
+fn de_lenient_opt_f64<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+    Ok(lenient_f64(&Value::deserialize(de)?))
+}
+
+fn ser_finite_f64<S: serde::Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(if v.is_finite() { *v } else { 0.0 })
+}
+
+fn ser_finite_opt_f64<S: serde::Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(f) => ser_finite_f64(f, s),
+        None => s.serialize_none(),
+    }
+}
+
 /// 元素种类（`type` 字段）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElementKind {
@@ -78,11 +113,19 @@ pub struct Element {
     pub kind_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    // 坐标坏一个整份模板就打不开太冤了：NaN 存盘会变成 `null`，手改的可能写成字符串。
+    // 读的时候 null / 认不出的当 0，写的时候非有限数写成 0
+    #[serde(default, deserialize_with = "de_lenient_f64", serialize_with = "ser_finite_f64")]
     pub x: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_f64", serialize_with = "ser_finite_f64")]
     pub y: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 旋转（弧度）：null / 认不出的当没有。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_lenient_opt_f64",
+        serialize_with = "ser_finite_opt_f64"
+    )]
     pub rotation: Option<f64>,
     #[serde(rename = "pageInfo", default, skip_serializing_if = "Option::is_none")]
     pub page_info: Option<Value>,

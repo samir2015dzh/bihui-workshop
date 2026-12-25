@@ -32,7 +32,7 @@ impl ImportedSheet {
     }
 
     /// 对应表格对话框勾选「自动段落」：
-    /// 对每个非空单元格执行 `g.a.a(text, gp_num, true)`（每段开头加 `gp_num` 个 `\t`，结尾加 `\n`）。
+    /// 对每个非空单元格补缩进（每段开头加 `gp_num` 个 `\t`，结尾加 `\n`）。
     pub fn apply_auto_paragraph(&mut self, gp_num: i32) {
         let gp = gp_num.max(0) as usize;
         for row in &mut self.data {
@@ -59,7 +59,7 @@ impl ImportedSheet {
         }
     }
 
-    /// 表格弹窗「添加 / 更新」时的「自动段落」（335–345 行对全部格子调 `g.a.a(text, 缩进, true)`）：
+    /// 表格弹窗「添加 / 更新」时的「自动段落」：
     /// 每段开头加 `gp_num` 个 `\t`、结尾加 `\n`。和 标准差异：先去掉每段已有的行首 `\t` 再缩进，
     /// 这样编辑已有表格再次「更新」时缩进不会越叠越多。全空白的格子变成空串。
     pub fn auto_paragraph_text(s: &str, gp_num: usize) -> String {
@@ -159,16 +159,25 @@ pub fn import_sheet_with_options(wb: &Workbook, index: usize, dpi: i32, red_only
     import(wb, sheet, dpi, red_only).map(Some)
 }
 
-/// 一次导入工作簿内全部工作表。
-pub fn import_all_sheets(wb: &Workbook, dpi: i32, red_only: bool) -> Result<Vec<ImportedSheet>, Error> {
-    (0..wb.sheets.len())
-        .map(|i| import_sheet_with_options(wb, i, dpi, red_only).map(|o| o.unwrap()))
-        .collect()
-}
+/// 导入网格总格数上限（约 100 MB 的空格子）。行列各自最多一万出头，乘起来能到一亿格、几个 GB。
+const MAX_CELLS: usize = 4_000_000;
 
 fn import(wb: &Workbook, sheet: &Sheet, dpi: i32, red_only: bool) -> Result<ImportedSheet, Error> {
     let last_row = sheet.last_row_num().clamp(0, LIMIT);
     let nrows = (last_row + 1) as usize;
+    // 分配之前先量一下网格会有多大（每行按出现过的最大列数补齐）
+    let widest = sheet
+        .rows
+        .iter()
+        .take_while(|(&r, _)| r as i32 <= last_row)
+        .map(|(_, row)| (row.last_cell_num().min(LIMIT) + 1).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    if nrows.saturating_mul(widest) > MAX_CELLS {
+        return Err(Error::Format(format!(
+            "表格太大：约 {nrows} 行 × {widest} 列，超过导入上限 {MAX_CELLS} 格，请删掉多余的空行空列再导入"
+        )));
+    }
     let mut data: Vec<Option<Vec<Option<String>>>> = vec![None; nrows];
     let mut heights = vec![0f32; nrows];
     let mut merges = sheet.merges.clone();
@@ -266,11 +275,13 @@ fn merge_into(v: &mut Vec<f32>, idx: usize, heights: bool) {
 /// 删掉整列（整行）都和左边（上边）同属一个合并区域的列（行），
 /// 列宽（行高）一起并过去。
 fn collapse(data: &mut Vec<Vec<Option<String>>>, merges: &mut [Range], heights: &mut Vec<f32>, widths: &mut Vec<f32>) {
-    'cols: loop {
-        let width = data[0].len() as i32;
-        for c in 1..width {
+    // 删掉一列不影响左边已经看过的，接着看同一个位置就行（以前每删一列、一行都从头再扫，长表要等很久）
+    let mut c = 1;
+    {
+        while c < data[0].len() as i32 {
             let all = (0..data.len() as i32).all(|r| merges.iter().any(|m| m.is_in_range(r, c) && m.is_in_range(r, c - 1)));
             if !all {
+                c += 1;
                 continue;
             }
             for row in data.iter_mut() {
@@ -285,15 +296,15 @@ fn collapse(data: &mut Vec<Vec<Option<String>>>, merges: &mut [Range], heights: 
                     m.last_col -= 1;
                 }
             }
-            continue 'cols;
         }
-        break;
     }
-    'rows: loop {
-        for r in 1..data.len() as i32 {
+    let mut r = 1;
+    {
+        while r < data.len() as i32 {
             let all = (0..data[r as usize].len() as i32)
                 .all(|c| merges.iter().any(|m| m.is_in_range(r, c) && m.is_in_range(r - 1, c)));
             if !all {
+                r += 1;
                 continue;
             }
             data.remove(r as usize);
@@ -306,9 +317,7 @@ fn collapse(data: &mut Vec<Vec<Option<String>>>, merges: &mut [Range], heights: 
                     m.last_row -= 1;
                 }
             }
-            continue 'rows;
         }
-        break;
     }
 }
 
@@ -387,5 +396,45 @@ mod auto_paragraph_tests {
         assert_eq!(ImportedSheet::auto_paragraph_text(&once, 2), once, "再次更新缩进不应叠加");
         assert_eq!(ImportedSheet::auto_paragraph_text(&once, 1), "\t第一段\n\t第二段\n");
         assert_eq!(ImportedSheet::auto_paragraph_text("  \n ", 1), "");
+    }
+}
+
+#[cfg(test)]
+mod size_limit_tests {
+    use super::*;
+    use crate::model::{Cell, Kind, Row, Style};
+    use std::collections::BTreeMap;
+
+    fn sheet(rows: &[(u32, u32)]) -> Workbook {
+        let mut map = BTreeMap::new();
+        for &(r, c) in rows {
+            let cell = Cell {
+                value: Value::Text("x".into()),
+                style: Style { format_index: 0, format: String::new(), top_border_color: 8, bottom_border_color: 8, font_rgb: Some([255, 0, 0]) },
+                num_text: None,
+                red_text: None,
+            };
+            map.insert(r, Row { height_pt: 15.0, cells: BTreeMap::from([(c, cell)]) });
+        }
+        let sheet = Sheet {
+            name: "表1".into(),
+            rows: map,
+            merges: Vec::new(),
+            default_row_height_pt: 15.0,
+            default_col_width_px: 64.0,
+            col_widths_px: vec![64.0; 16],
+        };
+        Workbook { kind: Kind::Xlsx, date1904: false, sheets: vec![sheet] }
+    }
+
+    #[test]
+    fn huge_sparse_grid_is_rejected_before_allocating() {
+        // 两个格子撑出 10001 × 10001 的网格（约一亿格）：先量尺寸、超限直接报错
+        let wb = sheet(&[(0, 0), (10_000, 10_000)]);
+        let err = import_sheet(&wb, 0, 96).unwrap_err();
+        assert!(err.to_string().contains("表格太大"), "{err}");
+        // 正常大小照常导入
+        let ok = import_sheet(&sheet(&[(0, 0), (3, 2)]), 0, 96).unwrap().unwrap();
+        assert_eq!(ok.data.len(), 4);
     }
 }

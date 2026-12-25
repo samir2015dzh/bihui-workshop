@@ -50,6 +50,10 @@ pub struct Streamer {
     paused_accum_ms: i64,
     /// `i`：暂停时记下的笔状态。
     saved_pen_up: bool,
+    /// 暂停时的模态，继续时插完抬落笔后还原。
+    saved_modal: crate::controller::Modal,
+    /// 暂停时笔的高低不是照本机设置来的，继续时原样恢复这一行。
+    saved_pen_line: Option<String>,
     /// `j`：已发未应答。
     in_flight: VecDeque<GcodeLine>,
     /// `k`：暂停时挪出来的待发行。
@@ -72,6 +76,8 @@ pub struct Streamer {
     timeouts: i32,
     /// `t`：最近一次写出的时刻。
     last_send_ms: i64,
+    /// 最近一次收到 ok 的时刻。
+    last_ok_ms: i64,
     /// `u`：Marlin 带行号校验和模式。
     numbered: bool,
     // ---- 动态预计时间 ----
@@ -83,6 +89,12 @@ pub struct Streamer {
     warm: bool,
     cost_prefix: Vec<f64>,
     last_rate: f64,
+    /// 算 `cost_prefix` 时用的固件种类，写到一半改写了还要再算。
+    marlin_family: bool,
+    /// Marlin 重发：`Resend: N` 后面紧跟的那个 ok 是坏行的，不能算到重发的新行上。
+    skip_ok: u32,
+    /// 重发以后一行一行等应答，直到重发的行有了应答（不再一下灌满一整窗，免得又溢出、连锁重发）。
+    resync: bool,
 }
 
 impl Streamer {
@@ -100,6 +112,8 @@ impl Streamer {
             paused_at: None,
             paused_accum_ms: 0,
             saved_pen_up: false,
+            saved_modal: Default::default(),
+            saved_pen_line: None,
             in_flight: VecDeque::new(),
             paused_queue: Vec::new(),
             in_flight_bytes: 0,
@@ -111,6 +125,7 @@ impl Streamer {
             has_timer: timer,
             timeouts: 0,
             last_send_ms: 0,
+            last_ok_ms: 0,
             numbered: false,
             job_start: 0,
             last_line: 0,
@@ -120,6 +135,9 @@ impl Streamer {
             warm: false,
             cost_prefix: vec![0.0],
             last_rate: 0.0,
+            marlin_family: false,
+            skip_ok: 0,
+            resync: false,
         }
     }
 
@@ -176,6 +194,8 @@ impl Streamer {
         self.numbered = false;
         self.last_send_ms = 0;
         self.sent_count = 0;
+        self.skip_ok = 0;
+        self.resync = false;
     }
 
     /// `a(String...)`：装入若干行，行号从 1 起（不去首尾空白，不跳空行）。
@@ -275,6 +295,12 @@ impl Streamer {
     }
 
     /// `j()`。
+    /// 还有事没完：在跑，或者停止以后收尾的抬笔、回原点还没发完、发出去的还没等到应答。
+    /// 这时开新任务会把旧的在途记录清掉，旧行的 ok 记到新行上，固件接收缓冲溢出。
+    pub fn is_busy(&self) -> bool {
+        self.running || !self.in_flight.is_empty() || !self.queue.is_empty()
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -339,7 +365,8 @@ impl Streamer {
     }
 
     /// `buildCost()`：按行号算每行相对耗时的前缀和。Grbl 的 `G4 P` 是秒，Marlin 的是毫秒、`S` 是秒。
-    fn build_cost(&mut self, marlin_family: bool) {
+    fn build_cost(&mut self) {
+        let marlin_family = self.marlin_family;
         let n = self.last_line.max(0) as usize;
         let mut cost = vec![0f64; n + 1];
         let (mut x, mut y, mut z, mut feed) = (0f64, 0f64, 0f64, 1000f64);
@@ -437,11 +464,42 @@ impl Streamer {
         self.warm = false;
     }
 
+    /// 还没发出去的行整体改写（写到一半换快慢），剩余时间跟着重算；行数不能变，变了就不动、返回假。
+    pub fn rewrite_unsent(&mut self, now: i64, f: impl FnOnce(&str) -> String) -> bool {
+        // 按改之前的行算出「估的 1 秒实际走多久」，改完接着用
+        self.eta_ms(now);
+        let rows = || self.queue.iter().chain(&self.paused_queue);
+        let old: Vec<&str> = rows().map(|l| l.text.as_str()).collect();
+        let new = f(&old.join("\n"));
+        let new: Vec<&str> = new.lines().collect();
+        if new.len() != old.len() {
+            return false;
+        }
+        // 行号是连着的：第一条带行号的行排在哪，后面的就往后数
+        let base = self.lines.iter().position(|l| l.number > 0).unwrap_or(0);
+        for (l, t) in self.queue.iter_mut().chain(&mut self.paused_queue).zip(new) {
+            l.text = t.to_string();
+            if l.number > 0 {
+                if let Some(x) = self.lines.get_mut(base + l.number as usize - 1).filter(|x| x.number == l.number) {
+                    x.text.clone_from(&l.text);
+                }
+            }
+        }
+        self.build_cost();
+        self.reset_rate(self.paused_at.unwrap_or(now));
+        true
+    }
+
     /// `e()`：开始发送。
     pub fn start(&mut self, ctrl: &mut Controller, port: &mut Port, now: i64) {
         if self.running {
             return;
         }
+        self.begin(ctrl, now);
+        self.send_more(ctrl, port, now);
+    }
+
+    fn begin(&mut self, ctrl: &mut Controller, now: i64) {
         self.running = true;
         self.paused = false;
         self.pause_pen_queued = false;
@@ -454,15 +512,32 @@ impl Streamer {
         self.sent_count = 0;
         self.timeouts = 0;
         self.remaining_ms = 0;
+        self.skip_ok = 0;
+        self.resync = false;
         self.queue.clear();
         self.queue.extend(self.lines.iter().cloned());
         self.job_start = now;
         self.done_line = 0;
         self.last_line = self.lines.iter().map(|l| l.number).fold(0, i32::max);
-        self.build_cost(ctrl.dialect.is_marlin_family());
+        self.marlin_family = ctrl.dialect.is_marlin_family();
+        self.build_cost();
         self.last_rate = 0.0;
         self.reset_rate(now);
-        self.send_more(ctrl, port, now);
+    }
+
+    /// 开始，但一行都不发、直接处在暂停里（K_AT「进纸后暂停」：纸一进好就停，不先写一小段）。
+    /// 点继续时先补抬笔，再接着发。
+    pub fn start_paused(&mut self, ctrl: &mut Controller, now: i64) {
+        if self.running {
+            return;
+        }
+        self.begin(ctrl, now);
+        self.paused = true;
+        self.paused_at = Some(now);
+        self.paused_queue.extend(self.queue.drain(..));
+        self.saved_pen_up = true;
+        self.saved_pen_line = None;
+        self.saved_modal = ctrl.modal();
     }
 
     /// `f()`：暂停 / 继续（切换）。
@@ -488,15 +563,27 @@ impl Streamer {
             }
             self.pause_pen_queued = false;
             self.queue.extend(self.paused_queue.drain(..));
+            // 暂停前笔是抬着的就保持抬着（Grbl / Marlin / K_AT 以前一律当落着，空走段暂停再继续会落笔划线）
             if !pen_was_not_sent {
-                self.queue
-                    .push_front(GcodeLine::command(&ctrl.pen_command(self.saved_pen_up)));
+                // 暂停插的抬笔改了模态（步进笔是 `G1G90 Z..F..`），继续前补一行还原
+                let inch = self.saved_modal.inch == Some(true);
+                let pen = self.saved_pen_line.take().unwrap_or_else(|| ctrl.pen_in(self.saved_pen_up, inch));
+                if let Some(r) = Controller::modal_restore(&pen, &self.saved_modal) {
+                    self.queue.push_front(GcodeLine::command(&r));
+                }
+                self.queue.push_front(GcodeLine::command(&pen));
+                // 暂停期间手动动过机器，单位换成了毫米
+                if inch && !ctrl.is_inch() {
+                    self.queue.push_front(GcodeLine::command("G20"));
+                }
             }
         } else {
             self.paused_at = Some(now);
             self.paused_queue.extend(self.queue.drain(..));
             self.saved_pen_up = ctrl.pen_is_up();
-            self.queue.push_front(GcodeLine::command(&ctrl.pen_command(true)));
+            self.saved_modal = ctrl.modal();
+            self.saved_pen_line = ctrl.pen_line();
+            self.queue.push_front(GcodeLine::command(&ctrl.pen_in(true, ctrl.is_inch())));
             self.pause_pen_queued = true;
         }
         if self.in_flight.is_empty() {
@@ -519,6 +606,9 @@ impl Streamer {
             self.queue.push_front(GcodeLine::command(&kat::eject_x()));
         }
         self.queue.push_front(GcodeLine::command(&ctrl.pen_command(true)));
+        if ctrl.is_inch() {
+            self.queue.push_front(GcodeLine::command("G21"));
+        }
         if self.in_flight.is_empty() {
             self.send_more(ctrl, port, now);
         }
@@ -531,11 +621,19 @@ impl Streamer {
         }
     }
 
-    /// 供桌面端在急停或收到 `ALARM:` 时立即清空在途锁并强制刷出抬笔/关激光指令。
-    pub fn emergency_abort(&mut self, ctrl: &mut Controller, port: &mut Port, now: i64) {
+    /// 报警、固件重启时整单作废：待发的、在途的（不会再有应答了）全清掉，什么也不发。
+    /// 这时坐标已经不可信，不能像 [`Self::stop`] 那样回原点。
+    pub fn emergency_abort(&mut self) {
+        self.queue.clear();
+        self.paused_queue.clear();
         self.in_flight.clear();
         self.in_flight_bytes = 0;
-        self.stop(ctrl, port, now);
+        self.running = false;
+        self.paused = false;
+        self.pause_pen_queued = false;
+        self.paused_at = None;
+        self.skip_ok = 0;
+        self.resync = false;
     }
 
     /// `k()`：尽量多发（见模块说明的流控规则）。
@@ -543,6 +641,10 @@ impl Streamer {
         self.emit(ctrl, StreamEvent::Progress);
         if self.queue.is_empty() && self.paused_queue.is_empty() && self.in_flight.is_empty() && self.running {
             self.running = false;
+            // 暂停时正好全发完了：写完就是写完，别留个「已暂停」
+            self.paused = false;
+            self.pause_pen_queued = false;
+            self.paused_at = None;
             self.emit(ctrl, StreamEvent::Complete);
             if self.auto_detach {
                 self.detach();
@@ -571,7 +673,7 @@ impl Streamer {
                 sent = true;
                 break;
             }
-            if !self.in_flight.is_empty() && cost + self.in_flight_bytes >= window {
+            if !self.in_flight.is_empty() && (self.resync || cost + self.in_flight_bytes >= window) {
                 break;
             }
             let item = self.queue.pop_front().expect("队头存在");
@@ -597,6 +699,7 @@ impl Streamer {
         }
         match ev {
             Event::ResponseOk => {
+                self.last_ok_ms = now;
                 self.on_ok(ctrl, port, now);
                 self.timeouts = (self.timeouts - 1).max(0);
             }
@@ -611,7 +714,12 @@ impl Streamer {
         if self.remaining_ms < 0 {
             self.remaining_ms = 0;
         }
+        if self.skip_ok > 0 {
+            self.skip_ok -= 1;
+            return;
+        }
         if let Some(item) = self.in_flight.pop_front() {
+            self.resync = false;
             if item.number != -1 {
                 self.acked(item.number, now);
                 self.emit(ctrl, StreamEvent::CommandComplete(item.number));
@@ -623,14 +731,24 @@ impl Streamer {
 
     /// 私有 `a(int)`：Marlin `Resend: N`，从行号 N 那行起重发，已发未应答清空。
     fn resend_from(&mut self, ctrl: &mut Controller, port: &mut Port, n: i32, now: i64) {
+        if !self.running {
+            return;
+        }
+        // 这一个 Resend 后面还跟着坏行的 ok，不算到新发的行上
+        self.skip_ok += 1;
+        // 原先在途的后面几行到了固件也会各报一次同一个 N：已经从 N 重发过了，不再清一遍、灌一遍
+        if self.resync && self.in_flight.front().is_some_and(|l| l.number == n) {
+            return;
+        }
         if let Some(idx) = self.lines.iter().position(|l| l.number == n) {
+            self.resync = true;
             self.in_flight.clear();
             self.in_flight_bytes = 0;
             if self.paused {
                 self.paused_queue.clear();
                 self.paused_queue.extend(self.lines[idx..].iter().cloned());
                 if self.pause_pen_queued && self.queue.is_empty() {
-                    self.queue.push_front(GcodeLine::command(&ctrl.pen_command(true)));
+                    self.queue.push_front(GcodeLine::command(&ctrl.pen_in(true, ctrl.is_inch())));
                 }
             } else {
                 self.queue.clear();
@@ -638,6 +756,19 @@ impl Streamer {
             }
         }
         self.send_more(ctrl, port, now);
+    }
+
+    /// 还在等应答的话：从什么时候起再没有动静，以及手上这几行里最慢的一行大约要走多久（毫秒）。
+    pub fn waiting(&self) -> Option<(i64, i64)> {
+        if self.in_flight.is_empty() {
+            return None;
+        }
+        // 固件自己还能再攒十几段：现在正走着的可能是二十行以前应答过的
+        let n = self.cost_prefix.len() - 1;
+        let hi = (self.done_line.max(0) as usize + self.in_flight.len() + 1).min(n);
+        let lo = (self.done_line.max(0) as usize).saturating_sub(20).min(hi);
+        let slow = self.cost_prefix[lo..=hi].windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        Some((self.last_send_ms.max(self.last_ok_ms), (slow * self.last_rate.max(1.0) * 1000.0) as i64))
     }
 
     /// 定时器：剩余预计时间 > 0、距上次发送超过它的 2 倍、
@@ -661,7 +792,6 @@ impl Streamer {
     }
 }
 
-/// 。
 fn java_round_f64(v: f64) -> i64 {
     if v.is_nan() {
         return 0;

@@ -1,20 +1,20 @@
 <div align="center">
 
-  <img src="crates/bh-app/icons/128x128.png" alt="Bihui Workshop" width="68" />
+  <img src="crates/bh-slint/assets/128x128.png" alt="Bihui Workshop" width="68" />
 
   # Bihui Workshop (笔绘工坊)
 
-  **A pure Rust + Tauri v2 desktop studio for single-line handwriting typesetting, vector/image toolpath generation, and pen-plotter CNC control**
+  **A pure Rust + Slint desktop studio for single-line handwriting typesetting, font making, vector/image toolpath generation, and pen-plotter CNC control**
 
   [简体中文](README.md) · [Features](#features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Fonts & Config](#fonts--runtime-configuration) · [HTTP API](#local-http-automation-api) · [Layout](#repository-layout) · [FAQ](#faq)
 
   ![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
   ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange.svg)
-  ![Tauri](https://img.shields.io/badge/Tauri-v2-24c8db.svg)
-  ![Workspace](https://img.shields.io/badge/Workspace-12%20Crates-0f766e.svg)
+  ![Slint](https://img.shields.io/badge/Slint-1.19-2379f4.svg)
+  ![Workspace](https://img.shields.io/badge/Workspace-16%20Crates-0f766e.svg)
 </div>
 
-> **100% local, zero outbound networking, zero external runtime dependencies.** Built as a 12-crate Cargo workspace with no JVM or native C/C++ DLLs — covering single-line handwriting layout, Excel/Word extraction, LaTeX math typesetting, flowchart editing, SVG/DXF/PDF/image-to-path conversion, multi-firmware serial streaming, and a local loopback HTTP automation API.
+> **Runs locally by default.** It only goes online if you choose cloud recognition or download a recognition model from inside the app. Built as a 16-crate Cargo workspace with a native UI and no browser engine — covering single-line handwriting layout, Excel/Word extraction, LaTeX math typesetting, flowchart editing, SVG/DXF/PDF/image-to-path conversion, multi-firmware serial streaming, and a local loopback HTTP automation API.
 
 ---
 
@@ -26,6 +26,9 @@
 - **Vector & image-to-path pipelines**:
   - Pure Rust SVG parser (including `<text>` to system TTF glyph outlines) and ASCII/Binary DXF parser (`$INSUNITS` scaling, block/insert/array expansion, splines).
   - Pure Rust PDF rasterizer and 6 image-to-toolpath algorithms: *Squiggle*, *Thinning* (skeleton), *Edge*, *Lines* (solid hatch), *Dot* (halftone), and *Sketch* (cross-hatch).
+- **Line art & recognition**: Turn photos and pencil drawings into single-line art; recognize printed text, handwritten notes, tables, formulas and flowcharts and rewrite them in your own handwriting. Use a cloud service (OpenAI-compatible API, your own key, stored encrypted) or local models downloaded in-app.
+- **Font making**: Write characters on the PC or a phone, or photograph a printed practice sheet, tidy stroke order, then fill in a full font from a few dozen to a few hundred samples.
+- **Writing control**: Write only the selection, resume an interrupted page (you are asked before a new page starts), silent / recommended / fast speeds, brush-like stroke tips, glyph morphing and cursive joins, and camera-based positioning.
 - **Multi-firmware serial streaming**: Supports **Grbl** (Servo / Stepper / Laser / inverted Bachin servo), **Marlin** (including SD card tree & upload), **K_AT** (auto paper-changer queue), and **EBB** protocols, plus a built-in `MOCK` virtual serial port for hardware-free testing.
 - **Local HTTP automation API**: Binds strictly to `http://127.0.0.1:8899` while the desktop app runs, letting scripts or agents inspect/edit canvas elements, run sequential layout with overflow dry-runs, switch tabs, and undo/redo.
 - **Single-line font tools**: Bidirectional conversion between `.gfont` single-line fonts and AutoCAD `.shp` / `BIGFONT`, plus legacy v0 `.gfont` upgrade (both GUI modal and headless CLI).
@@ -64,7 +67,7 @@ flowchart LR
         GC["bh-gcode<br/>Path Sorting & G-code"]
         SR["bh-serial<br/>Windowed Streaming (Grbl/Marlin/K_AT/EBB/MOCK)"]
         AP["bh-api<br/>127.0.0.1:8899 HTTP API"]
-        UI["bh-app<br/>Tauri v2 + Web Canvas Studio"]
+        UI["bh-slint / bh-desk<br/>Native Slint Studio"]
 
         LY --> GC --> SR
         LY --> UI
@@ -76,7 +79,11 @@ flowchart LR
 
 | Crate | Responsibility |
 | --- | --- |
-| [`bh-app`](crates/bh-app) | Tauri v2 + Web Canvas desktop app, tray/window management, 9-slot sheet autosave, rotating logs, and CLI font tools |
+| [`bh-slint`](crates/bh-slint) | Native Slint desktop UI: canvas, side panels, dialogs, tray, and themes |
+| [`bh-desk`](crates/bh-desk) | UI-independent desktop logic: layout and export, job queue and resume, font making, autosave, logs, and CLI font tools |
+| [`bh-ocr`](crates/bh-ocr) | Text, formula, and flowchart recognition via cloud (OpenAI-compatible) or local ONNX Runtime models |
+| [`bh-capture`](crates/bh-capture) | Image capture from clipboard, screen, and camera |
+| [`bh-xml`](crates/bh-xml) | XML nesting-depth check that guards recursive parsers |
 | [`bh-api`](crates/bh-api) | Loopback HTTP automation server on `127.0.0.1:8899` (`/ping`, `/doc`, `/page`, `/boxes`, `/elements`, `/layout`, `/open`, `/tab`, `/undo`, `/redo`) |
 | [`bh-layout`](crates/bh-layout) | Note / Text / Sheet / Grid typesetting, vertical/horizontal flow, flowchart rendering, and machine coordinate transforms |
 | [`bh-gfont`](crates/bh-gfont) | `.gfont` reader/writer, 57 derived glyphs, AutoCAD `.shp` converter, and optional runtime-key v5 header decryption |
@@ -93,10 +100,10 @@ flowchart LR
 
 ## Design Principles & Security Boundaries
 
-1. **Strictly offline**: Zero outbound HTTP client dependencies, no telemetry, no update checks, no hardware fingerprinting, and no online licensing. Tauri CSP locks `connect-src` to `'self'` and local IPC.
+1. **Local by default**: No telemetry, no update checks, no hardware fingerprinting, and no online licensing. The app goes online in only two cases, both started by you: cloud recognition (the image is sent to the service you configured) and model downloads (verified by SHA-256). Phone handwriting capture opens a temporary LAN port protected by a one-time token and closes with its window.
 2. **Hardware-safe by default**: The app never opens physical COM/serial ports automatically on startup (`auto_connect=false`) and ships a `MOCK` virtual controller for safe offline development.
 3. **Open font format by default**: Reads and writes unencrypted **v4 `.gfont`** out of the box. No proprietary font key is embedded in this repository; users who own encrypted v5 `.gfont` files can supply a 16-byte key at runtime via environment variable or local gitignored file.
-4. **Tested & defensive**: Covered by **234** unit, integration, and `proptest` suites plus 6 `cargo-fuzz` targets; settings ZIP import validates against Zip Slip traversal and refuses to apply while a machine is busy.
+4. **Tested & defensive**: Covered by nearly **700** unit, integration, and `proptest` suites plus 6 `cargo-fuzz` targets; settings ZIP import validates against Zip Slip traversal and refuses to apply while a machine is busy.
 
 ---
 
@@ -105,10 +112,7 @@ flowchart LR
 ### Prerequisites
 
 - **Rust toolchain** (Edition 2021, latest stable recommended)
-- **Platform prerequisites for Tauri v2**:
-  - Windows: MSVC Build Tools + Microsoft Edge WebView2
-  - macOS: Xcode Command Line Tools
-  - Linux: WebKitGTK and standard Tauri v2 development packages
+- **Windows 10/11** with MSVC Build Tools (the desktop app uses Windows capture, networking, and encryption APIs; macOS and Linux are not supported yet)
 
 ### 1. Clone & Verify
 
@@ -127,23 +131,23 @@ cargo test --workspace
 
 ```bash
 # Launch desktop UI (does not open physical serial ports; serves http://127.0.0.1:8899)
-cargo run -p bh-app
+cargo run -p bh-slint
 
 # Build optimized release binary
-cargo build --release -p bh-app
+cargo build --release -p bh-slint
 ```
 
 ### 3. Headless CLI Font Tools
 
 ```bash
 # Convert AutoCAD .shp to open unencrypted v4 .gfont
-cargo run -p bh-app -- shptool input.shp -o output.gfont --name "Engineering" --author "CAD" --baseline 30
+cargo run -p bh-slint -- shptool input.shp -o output.gfont --name "Engineering" --author "CAD" --baseline 30
 
 # Export .gfont to AutoCAD BIGFONT (.shp)
-cargo run -p bh-app -- gfonttool input.gfont -o output.shp --size 96 --baseline 30
+cargo run -p bh-slint -- gfonttool input.gfont -o output.shp --size 96 --baseline 30
 
 # Upgrade a legacy v0 plaintext .gfont
-cargo run -p bh-app -- oldtool legacy_v0.gfont -o upgraded.gfont
+cargo run -p bh-slint -- oldtool legacy_v0.gfont -o upgraded.gfont
 ```
 
 ### 4. Fuzzing (Optional)
@@ -209,11 +213,15 @@ curl http://127.0.0.1:8899/doc
 
 ```text
 bihui-workshop/
-├── Cargo.toml                 # 12-crate Cargo workspace (GPL-3.0-or-later)
+├── Cargo.toml                 # 16-crate Cargo workspace (GPL-3.0-or-later)
 ├── config/
 │   └── default.properties     # Default motion & machine parameters (auto_connect=false)
 ├── crates/
-│   ├── bh-app/                # Tauri v2 desktop app, icons, and Web Canvas UI (ui/)
+│   ├── bh-slint/              # Slint desktop UI and icons (ui/)
+│   ├── bh-desk/               # Desktop logic, UI-independent
+│   ├── bh-ocr/                # Text, formula, and flowchart recognition
+│   ├── bh-capture/            # Clipboard, screen, and camera capture
+│   ├── bh-xml/                # XML nesting-depth check
 │   ├── bh-api/                # Loopback 127.0.0.1:8899 HTTP automation API
 │   ├── bh-config/             # Machine profiles, ~/.bihui-workshop store & ZIP backup
 │   ├── bh-dxf/                # ASCII / Binary DXF parser & toolpath expansion
@@ -249,3 +257,5 @@ Use *Export Settings / Import Settings* in the app to bundle `~/.bihui-workshop/
 ## License
 
 Licensed under the **[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE)**. See [LICENSE](LICENSE) for the full text.
+
+`config/hanzi/medians.bin` is derived from [Make Me a Hanzi](https://github.com/skishore/makemeahanzi) and is distributed under the [Arphic Public License](config/hanzi/ARPHICPL.TXT), not the GPL. Recognition models are not bundled; the app downloads them from Hugging Face under their own licenses.

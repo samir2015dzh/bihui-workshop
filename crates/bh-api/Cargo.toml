@@ -12,7 +12,6 @@ bh-config = { path = "../bh-config" }
 bh-formula = { path = "../bh-formula" }
 bh-image = { path = "../bh-image" }
 bh-layout = { path = "../bh-layout" }
-image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 tiny_http = "0.12"
 
@@ -20,4 +19,5 @@ tiny_http = "0.12"
 bh-gcode = { path = "../bh-gcode" }
 bh-gfont = { path = "../bh-gfont" }
 bh-serial = { path = "../bh-serial" }
+image = { version = "0.25", default-features = false, features = ["png"] }
 proptest.workspace = true

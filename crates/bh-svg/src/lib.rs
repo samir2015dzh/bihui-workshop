@@ -8,6 +8,7 @@
 //! 5. 归零包围盒左上角并按机器坐标系配置变换，交付给 G-code 生成器（[`to_generator_paths`]）。
 
 pub mod affine;
+pub mod css;
 pub mod flatten;
 pub mod font;
 pub mod jpath;
@@ -17,7 +18,7 @@ pub mod svgtree;
 pub mod text;
 pub mod walk;
 
-pub use font::FontLibrary;
+pub use font::{FontLibrary, ResolvedFont};
 pub use jpath::{Path, LINE, MOVE};
 
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +51,14 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options { dpi: 96, simplify_slider: 0, scale: 1.0, internal_scale: 1.0, reverse_y: true }
+    }
+}
+
+impl Options {
+    /// 一个像素合多少毫米（算上页签缩放）。
+    pub fn mm_per_px(&self) -> f32 {
+        let dpi = if self.dpi > 0 { self.dpi } else { 96 };
+        1.0f32 / dpi as f32 * 25.4f32 * self.scale * self.internal_scale
     }
 }
 
@@ -97,9 +106,8 @@ fn parse_lenient(src: &str) -> Result<svgtree::Document, Error> {
 }
 
 fn unknown_prefix(src: &str) -> Option<String> {
-    let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    match roxmltree::Document::parse_with_options(src, opts) {
-        Err(roxmltree::Error::UnknownNamespace(p, _)) => Some(p),
+    match bh_xml::parse(src) {
+        Err(bh_xml::Error::Xml(roxmltree::Error::UnknownNamespace(p, _))) => Some(p),
         _ => None,
     }
 }
@@ -149,17 +157,22 @@ fn root_insert_pos(src: &str) -> Option<usize> {
 
 /// 步骤 1~4：SVG 文件内容 → 毫米路径列表。
 pub fn svg_tab_paths(bytes: &[u8], opts: &Options, fonts: &FontLibrary) -> Result<Vec<Path>, Error> {
-    let safe_dpi = if opts.dpi > 0 { opts.dpi } else { 96 };
     let svg = String::from_utf8_lossy(bytes);
-    let mut paths = svg_pixel_paths(&svg, safe_dpi, simplify_from_slider(opts.simplify_slider), fonts)?;
-    let k = 1.0f32 / safe_dpi as f32 * 25.4f32 * opts.scale * opts.internal_scale;
-    for p in &mut paths {
-        p.scale(k, if opts.reverse_y { -k } else { k });
-    }
+    let mut paths = svg_pixel_paths(&svg, opts.dpi, 0.0, fonts)?;
+    finish_tab(&mut paths, opts.simplify_slider, opts.mm_per_px(), opts.reverse_y);
     Ok(paths)
 }
 
-/// 坐标系设置（`data.AxesData`），出厂值：原点左上（`Position.values()[0]`）、只反 Y。
+/// 页签的最后一步：先按滑块简化，再缩放、翻 Y。前面的解析跟滑块、缩放都无关，可以留着反复用。
+pub fn finish_tab(paths: &mut [Path], simplify_slider: i32, k: f32, reverse_y: bool) {
+    let eps = simplify_from_slider(simplify_slider);
+    for p in paths {
+        p.simplify(eps);
+        p.scale(k, if reverse_y { -k } else { k });
+    }
+}
+
+/// 坐标系设置，出厂值：原点左上（`Position.values()[0]`）、只反 Y。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Axes {
     pub origin: Origin,

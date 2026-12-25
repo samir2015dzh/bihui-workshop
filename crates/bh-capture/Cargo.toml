@@ -1,0 +1,20 @@
+[package]
+name = "bh-capture"
+description = "笔绘工坊取图：剪贴板图片、屏幕截图、摄像头拍照（Windows 自带接口，自动测试走假设备）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.5"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }

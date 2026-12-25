@@ -1,0 +1,216 @@
+// 弹窗里的可交互画布（公式预览、图形画板、流程图、路径查看器）和可滚动表格（表格编辑、固件参数）。
+import { T, U, Op } from "theme.slint";
+import { Tap, Btn, Thumb, HThumb } from "widgets.slint";
+import { OpView } from "stage.slint";
+
+export struct CvEdit { id: string, x: length, y: length, w: length, h: length, text: string }
+
+export global Cv {
+  in property <[Op]> ops;
+  // 画面大小；比可见区大时能滚动
+  in property <length> pw;
+  in property <length> ph;
+  in-out property <length> sx;
+  in-out property <length> sy;
+  in property <int> cursor;
+  // 滚轮全部交给 Rust（路径查看器），否则只拦 Ctrl+滚轮
+  in property <bool> eat-wheel;
+  // 直接盖在画面上的文字框（流程图双击改字）
+  in property <[CvEdit]> edits;
+  callback size(length, length);
+  // kind：0 移动 1 按下 2 松开 4 取消
+  callback ev(kind: int, button: int, x: length, y: length, shift: bool, alt: bool);
+  callback double(length, length);
+  callback wheel(x: length, y: length, dy: length);
+}
+
+component EditBox inherits Rectangle {
+  in property <CvEdit> e;
+  in property <bool> first;
+  x: e.x; y: e.y; width: e.w; height: e.h;
+  border-width: 1.5px; border-radius: 4px; border-color: T.accent; background: T.panel;
+  drop-shadow-blur: 14px; drop-shadow-offset-y: 4px; drop-shadow-color: T.shadow-sm;
+  clip: true;
+  init => { ti.text = e.text; if (first) { ti.focus(); ti.select-all(); } }
+  ti := TextInput {
+    x: 5px; y: 3px; width: parent.width - 10px; height: parent.height - 6px;
+    single-line: false; wrap: word-wrap; font-size: 13px; color: T.text;
+    selection-background-color: T.accent.with-alpha(30%); selection-foreground-color: T.text;
+    edited => { U.put(e.id, self.text); }
+    key-pressed(k) => {
+      if (self.preedit-text != "") { return reject; }
+      if (k.text == Key.Escape) { U.act("d.edit-esc", ""); return accept; }
+      if (k.text == Key.Return && k.modifiers.control) { U.act("d.edit-ok", ""); return accept; }
+      reject
+    }
+  }
+}
+
+// 画布表格里就地改字：回车换行，Tab 到下一格，Ctrl+回车或点别处保存，Esc 取消
+export component CellBox inherits Rectangle {
+  in property <CvEdit> e;
+  x: e.x; y: e.y; width: e.w; height: max(e.h, ci.preferred-height + 10px);
+  border-width: 2px; border-color: T.accent; border-radius: 3px; background: T.paper;
+  drop-shadow-blur: 14px; drop-shadow-offset-y: 4px; drop-shadow-color: T.shadow-sm;
+  init => { ci.text = e.text; ci.focus(); ci.select-all(); }
+  TouchArea { mouse-cursor: text; clicked => { ci.focus(); } }
+  ci := TextInput {
+    x: 6px; y: 5px; width: parent.width - 12px; height: parent.height - 10px;
+    // 底色是纸色：字用配套的墨色（深色主题开「白纸预览」时 T.text 是浅色，白底上看不见）
+    single-line: false; wrap: word-wrap; font-size: 14px; color: T.ink;
+    selection-background-color: T.accent.with-alpha(30%); selection-foreground-color: T.ink;
+    edited => { U.act("cell-put", self.text); }
+    key-pressed(k) => {
+      if (self.preedit-text != "") { return reject; }
+      if (k.text == Key.Escape) { U.act("cell-esc", ""); return accept; }
+      if (k.text == Key.Return && k.modifiers.control) { U.act("cell-ok", ""); return accept; }
+      if (k.text == Key.Backtab || (k.text == Key.Tab && k.modifiers.shift)) { U.act("cell-prev", ""); return accept; }
+      if (k.text == Key.Tab) { U.act("cell-next", ""); return accept; }
+      if (k.modifiers.control && (k.text == "d" || k.text == "D" || k.text == "g" || k.text == "G")) { return accept; }
+      reject
+    }
+  }
+}
+
+export component Board inherits Rectangle {
+  in property <length> h;
+  in property <bool> black;
+  height: h; vertical-stretch: 0;
+  border-radius: black ? 10px : 9px; border-width: 1px; border-color: black ? #283040 : T.line;
+  background: black ? #000000 : T.paper;
+  init => { Cv.size(self.width - 2px, self.height - 2px); }
+  changed width => { Cv.size(self.width - 2px, self.height - 2px); }
+  Rectangle {
+    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 8px; clip: true;
+    Flickable {
+      interactive: false;
+      content-width: max(self.width, Cv.pw); content-height: max(self.height, Cv.ph);
+      content-x <=> Cv.sx; content-y <=> Cv.sy;
+      Rectangle {
+        x: 0; y: 0; width: Cv.pw; height: Cv.ph;
+        for o in Cv.ops: OpView { op: o; }
+      }
+      ta := TouchArea {
+        mouse-cursor: Cv.cursor == 1 ? grab : Cv.cursor == 2 ? grabbing : Cv.cursor == 5 ? crosshair : default;
+        pointer-event(e) => {
+          if (e.kind == PointerEventKind.down) { U.blur(); }
+          Cv.ev(e.kind == PointerEventKind.down ? 1 : e.kind == PointerEventKind.up ? 2 : e.kind == PointerEventKind.cancel ? 4 : 0,
+            e.button == PointerEventButton.middle ? 1 : e.button == PointerEventButton.right ? 2 : 0,
+            self.mouse-x, self.mouse-y, e.modifiers.shift, e.modifiers.alt);
+        }
+        double-clicked => { Cv.double(self.mouse-x, self.mouse-y); }
+        scroll-event(e) => {
+          if (Cv.eat-wheel || e.modifiers.control) { Cv.wheel(self.mouse-x, self.mouse-y, e.delta-y); return accept; }
+          reject
+        }
+      }
+      for e[i] in Cv.edits: EditBox { e: e; first: i == 0; }
+    }
+    Thumb { x: parent.width - 7px; y: 0; height: parent.height; view: parent.height; total: Cv.ph; pos <=> Cv.sy; }
+    HThumb { x: 0; y: parent.height - 7px; width: parent.width; view: parent.width; total: Cv.pw; pos <=> Cv.sx; }
+  }
+}
+
+// kind：0 输入框 1 文字 2 表头 3 表头里的窄数字框；style：1 灰字 2 灰字居中 3 改过 4 填错了 5 居中 6 灰字（大一号）
+export struct GCell { id: string, text: string, label: string, kind: int, style: int, x: length, y: length, w: length, h: length }
+
+export global Gd {
+  in property <[GCell]> cells;
+  in property <length> cw;
+  in property <length> ch;
+  in property <string> empty;
+  in-out property <length> sx;
+  in-out property <length> sy;
+  callback view(length, length);
+  callback scrolled();
+}
+
+component GInp inherits Rectangle {
+  in property <string> id;
+  in property <string> v;
+  in property <int> style;
+  in property <length> px: 7px;
+  in property <length> fs: 12px;
+  background: style == 3 ? T.accent-soft : style == 4 ? T.danger-soft : transparent;
+  border-width: ti.has-focus ? 2px : style == 4 ? 1px : 0px;
+  border-color: ti.has-focus ? T.accent : T.danger;
+  init => { ti.text = v; }
+  changed v => { if (ti.text != v) { ti.text = v; } }
+  TouchArea { mouse-cursor: text; clicked => { ti.focus(); } }
+  box := Rectangle {
+    x: px; width: parent.width - 2 * px; clip: true;
+    ti := TextInput {
+      property <length> cx;
+      x: min(0px, max(box.width - self.width - self.text-cursor-width, cx));
+      width: max(box.width - self.text-cursor-width, self.preferred-width); height: 100%;
+      font-size: fs; font-weight: style == 3 ? 600 : 400; color: style == 3 ? T.accent-text : T.text; vertical-alignment: center;
+      selection-background-color: T.accent.with-alpha(30%); selection-foreground-color: T.text;
+      cursor-position-changed(p) => {
+        if (p.x + cx < 0px) { cx = -p.x; }
+        else if (p.x + cx > box.width - self.text-cursor-width) { cx = box.width - p.x - self.text-cursor-width; }
+      }
+      edited => { U.put(id, self.text); }
+    }
+  }
+}
+
+export component GridView inherits Rectangle {
+  in property <length> max-h;
+  height: min(max-h, Gd.empty != "" ? 90px : Gd.ch + 2px); vertical-stretch: 0;
+  border-radius: 9px; border-width: 1px; border-color: T.line; background: T.panel;
+  init => { Gd.view(self.width - 2px, max-h - 2px); }
+  changed width => { Gd.view(self.width - 2px, max-h - 2px); }
+  property <length> ox: Gd.sx;
+  property <length> oy: Gd.sy;
+  changed ox => { Gd.scrolled(); }
+  changed oy => { Gd.scrolled(); }
+  if Gd.empty != "": Text { width: parent.width - 28px; text: Gd.empty; font-size: 12px; color: T.muted; wrap: word-wrap; horizontal-alignment: center; }
+  if Gd.empty == "": Rectangle {
+    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 8px; clip: true;
+    Flickable {
+      interactive: false;
+      content-width: max(self.width, Gd.cw); content-height: max(self.height, Gd.ch);
+      content-x <=> Gd.sx; content-y <=> Gd.sy;
+      TouchArea { mouse-cursor: default; scroll-event(e) => { U.blur(); reject } }
+      for c in Gd.cells: Rectangle {
+        x: c.x - 1px; y: c.y - 1px; width: c.w + 1px; height: c.h + 1px;
+        border-width: 1px; border-color: T.line; background: c.kind >= 2 ? T.panel-subtle : transparent;
+        if c.kind == 0: GInp { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; id: c.id; v: c.text; style: c.style; }
+        if c.kind == 1 || c.kind == 2: Text {
+          x: 6px; width: parent.width - 12px; height: 100%; text: c.text; overflow: elide; vertical-alignment: center;
+          font-size: c.kind == 1 && c.style == 1 ? 11px : 12px; font-weight: c.kind == 2 ? 600 : 400;
+          color: c.kind == 2 || c.style == 1 || c.style == 2 || c.style == 6 ? T.muted : T.text;
+          horizontal-alignment: c.kind == 2 || c.style == 2 || c.style == 5 ? center : left;
+        }
+        if c.kind == 3: HorizontalLayout {
+          alignment: center; spacing: 4px;
+          Text { text: c.label; font-size: c.style == 2 ? 11px : 12px; font-weight: c.style == 2 ? 400 : 600; color: T.muted; vertical-alignment: center; }
+          VerticalLayout {
+            alignment: center;
+            Rectangle { width: 50px; height: 21px; border-radius: 5px; border-width: c.style == 2 ? 0px : 1px; border-color: T.fieldline; background: c.style == 2 ? transparent : T.field; GInp { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; px: 4px; fs: 11px; id: c.id; v: c.text; } }
+          }
+        }
+      }
+    }
+    Thumb { x: parent.width - 7px; y: 0; height: parent.height; view: parent.height; total: Gd.ch; pos <=> Gd.sy; }
+    HThumb { x: 0; y: parent.height - 7px; width: parent.width; view: parent.width; total: Gd.cw; pos <=> Gd.sx; }
+  }
+}
+
+// 点开有几项可选的按钮（流程图「自动布局」）
+export component DropBtn inherits Rectangle {
+  in property <string> t;
+  in property <string> tip;
+  in property <[string]> opts;
+  callback pick(int);
+  width: b.preferred-width; height: 26px;
+  b := Btn { width: 100%; t: t; sz: 1; st: 2; ico: @image-url("icons/chevronDown.svg"); ico-s: 12px; ico-end: true; tip: root.tip; clicked => { pop.show(); } }
+  pop := PopupWindow {
+    x: 0; y: 30px; width: 180px; height: opts.length * 28px + 8px;
+    close-policy: close-on-click-outside;
+    Rectangle {
+      background: T.panel; border-width: 1px; border-color: T.line; border-radius: 7px;
+      for o[i] in opts: Btn { x: 4px; y: 5px + i * 28px; width: parent.width - 8px; t: o; sz: 1; clicked => { root.pick(i); pop.close(); } }
+    }
+  }
+}

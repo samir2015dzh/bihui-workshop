@@ -1,0 +1,4 @@
+f004	根与系数	x_1 + x_2 = -\frac{b}{a}, \quad x_1 x_2 = \frac{c}{a}
+f019	余弦定理	a^2 = b^2 + c^2 - 2bc \cos A
+f026	椭圆	\frac{x^2}{a^2} + \frac{y^2}{b^2} = 1 \quad (a > b > 0)
+f037	链式法则	\frac{dy}{dx} = \frac{dy}{du} \cdot \frac{du}{dx}

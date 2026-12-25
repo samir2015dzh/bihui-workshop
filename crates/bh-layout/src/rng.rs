@@ -1,11 +1,10 @@
 //! 原实现排版用到的两个随机数生成器，按位复现。
 //!
-//! - [`XorShift`]：`j.e`（xorshift128+，`setSeed` 用 murmur3 fmix64 混合），`j.b` 里的静态实例。排版的首字随机位移、
+//! - [`XorShift`]（xorshift128+，`setSeed` 用 murmur3 fmix64 混合）。排版的首字随机位移、
 //!   Y 向抖动、各种随机范围、按出现比例选字体都用它。
 //! - [`JavaRandom`]：`java.util.Random`（48 位线性同余），`Math.random()` 背后的那个。只有文字框没有
 //!   出现比例（`fontChance == null`）时选字体才用。
 
-/// `j.e`。
 #[derive(Debug, Clone)]
 pub struct XorShift {
     a: i64,
@@ -64,7 +63,7 @@ impl XorShift {
         }
     }
 
-    /// `j.b.a(int, int)`：`[lo, hi]` 里的整数（注意 `lo == hi` 时仍须调用 `next_int(1)` 推进随机流以）。
+    /// `[lo, hi]` 里的整数（注意 `lo == hi` 时仍须调用 `next_int(1)` 推进随机流以）。
     pub fn int_range(&mut self, lo: i32, hi: i32) -> i32 {
         if lo > hi {
             return lo;
@@ -78,12 +77,12 @@ impl XorShift {
         }
     }
 
-    /// `j.b.b(float, float)`：`lo + nextFloat() * (hi - lo)`。
+    /// `lo + nextFloat() * (hi - lo)`。
     pub fn float_range(&mut self, lo: f32, hi: f32) -> f32 {
         lo + self.next_float() * (hi - lo)
     }
 
-    /// `j.b.c(float)`：`nextFloat() * v`。
+    /// `nextFloat() * v`。
     pub fn times(&mut self, v: f32) -> f32 {
         self.next_float() * v
     }

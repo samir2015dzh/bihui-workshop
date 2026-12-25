@@ -1,13 +1,13 @@
 //! 字体库：`gcodeFonts` 目录下的 `.gfont`，按名字加载并缓存（/ ）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 
 use bh_gcode::Path;
 use bh_gfont::GFont;
 use serde::{Deserialize, Serialize};
 
-/// 缺字检测完整明细（与 `fonts.E_u` 弹窗）。
+/// 缺字检测完整明细。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingCharsReport {
@@ -39,6 +39,7 @@ pub struct Font {
     pub maker: String,
     gf: GFont,
     paths: HashMap<u16, Option<Path>>,
+    cursive: Option<bool>,
 }
 
 impl Font {
@@ -46,7 +47,6 @@ impl Font {
     pub fn display_name(&self) -> &str {
         &self.gf.header.name
     }
-    /// （含真字形与 `fonts/Derived` 派生字形）。
     pub fn has(&self, ch: u16) -> bool {
         self.gf.has(ch)
     }
@@ -74,7 +74,43 @@ impl Font {
         self.paths.insert(ch, p.clone());
         p
     }
+
+    /// 笔画是不是按写字顺序存的：看「三」「主」从上到下、「川」「州」从左到右。没有这些字时当作是。
+    pub fn in_order(&mut self) -> bool {
+        let (mut good, mut all) = (0, 0);
+        for (set, x) in [("三二主言", 0), ("川州八", 1)] {
+            for ch in set.encode_utf16() {
+                let Some(p) = self.glyph_path(ch) else { continue };
+                let s: Vec<f32> = p.iter().filter(|q| q.0 == 0).map(|q| if x == 1 { q.1 } else { q.2 }).collect();
+                all += s.len().saturating_sub(1);
+                good += s.windows(2).filter(|w| w[1] > w[0]).count();
+            }
+        }
+        good * 10 >= all * 6
+    }
+
+    /// 字体自己是不是已经带连笔：常用字的笔数比该有的少一截就算。
+    pub fn cursive(&mut self) -> bool {
+        if let Some(c) = self.cursive {
+            return c;
+        }
+        let (mut have, mut want) = (0, 0);
+        for (n, set) in STROKES {
+            for ch in set.encode_utf16() {
+                if let Some(p) = self.glyph_path(ch).filter(|p| !p.is_empty()) {
+                    have += p.types.iter().filter(|t| **t == 0).count();
+                    want += n;
+                }
+            }
+        }
+        let c = want > 0 && (have as f32) < want as f32 * 0.72;
+        self.cursive = Some(c);
+        c
+    }
 }
+
+/// 判断字体带不带连笔用的常用字，按笔数分组。
+const STROKES: [(usize, &str); 6] = [(3, "三大小上工土"), (4, "不中心文王天"), (5, "生用四正立出"), (6, "在有年同自行"), (7, "我来里作但体"), (8, "的国和到明青")];
 
 /// `gcodeFonts` 目录。字体按需加载，只读。
 pub struct FontLib {
@@ -152,8 +188,9 @@ impl FontLib {
         }
         let exact = self.files.iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == name));
         let path = exact.or_else(|| self.files.iter().find(|p| p.file_name().is_some_and(|n| same_font_name(&n.to_string_lossy(), name)))).cloned();
-        let id = path.and_then(|p| GFont::open(&p).ok()).map(|gf| {
-            self.fonts.push(Font { name: name.to_string(), size: gf.header.size, maker: gf.header.e.clone(), gf, paths: HashMap::new() });
+        // 字库头里的设计字号是排版的除数（字号mm / size）：0 或负数的坏字库排出来全是 inf/NaN，当打不开处理
+        let id = path.and_then(|p| GFont::open(&p).ok()).filter(|gf| gf.header.size > 0).map(|gf| {
+            self.fonts.push(Font { name: name.to_string(), size: gf.header.size, maker: gf.header.e.clone(), gf, paths: HashMap::new(), cursive: None });
             self.fonts.len() - 1
         });
         self.by_name.insert(name.to_string(), id);
@@ -195,8 +232,9 @@ impl FontLib {
                 let Ok(u) = u16::try_from(ch as u32) else {
                     return false;
                 };
+                // 打不开的字库（找不到、坏文件）什么字都写不出来，不能算「能写」，否则面板上的符号不置灰、写出来是空的
                 ids.iter().any(|&opt_id| match opt_id {
-                    None => true,
+                    None => false,
                     Some(id) => self.fonts[id].has(u),
                 })
             })
@@ -213,14 +251,15 @@ impl FontLib {
             return Vec::new();
         }
         let mut missing = Vec::new();
+        let mut seen = HashSet::new();
         for ch in text.chars() {
-            if ch.is_whitespace() || ch.is_control() || ch == '\u{3000}' {
+            if ch.is_whitespace() || ch.is_control() || ch == '\u{3000}' || !seen.insert(ch) {
                 continue;
             }
             let supported = u16::try_from(ch as u32)
                 .ok()
                 .is_some_and(|u| ids.iter().any(|&id| self.fonts[id].has(u)));
-            if !supported && !missing.contains(&ch) {
+            if !supported {
                 missing.push(ch);
             }
         }
@@ -249,12 +288,14 @@ impl FontLib {
             }
         }
 
+        // 去重用集合：整篇长文（几万字）逐字 `Vec::contains` 是字数 × 不同字数，粘一大段要卡好几秒。顺序照出现先后
         let mut unique_chars = Vec::new();
+        let mut seen = HashSet::new();
         for ch in text.chars() {
             if ch.is_whitespace() || ch.is_control() || ch == '\u{3000}' || ch == '\u{2002}' {
                 continue;
             }
-            if !unique_chars.contains(&ch) {
+            if seen.insert(ch) {
                 unique_chars.push(ch);
             }
         }

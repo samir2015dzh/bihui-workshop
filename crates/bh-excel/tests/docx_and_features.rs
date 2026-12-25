@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Write};
 
-use bh_excel::import::{import_all_sheets, import_sheet, import_sheet_with_options};
+use bh_excel::import::{import_sheet, import_sheet_with_options};
 use bh_excel::model::Range;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -207,8 +207,27 @@ fn wps_style_xlsx_furigana_and_multi_sheet() {
         ("xl/worksheets/sheet2.xml", sheet2),
     ]);
     let wb = bh_excel::from_bytes(&bytes).unwrap();
-    let all = import_all_sheets(&wb, 96, true).unwrap();
+    let all: Vec<_> = (0..wb.sheets.len()).map(|i| import_sheet_with_options(&wb, i, 96, true).unwrap().unwrap()).collect();
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].data, vec![vec![Some("张三".into()), Some("98.5".into())]]);
     assert_eq!(all[1].data, vec![vec![Some("王五".into()), Some("优秀".into())]]);
+}
+
+/// 套得极深的、跨列撑出几亿格的：报错，不把程序带崩。
+#[test]
+fn hostile_documents_are_refused() {
+    let body = |b: &str| format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{b}</w:body></w:document>"#);
+    let deep = body(&("<w:p>".repeat(100_000) + &"</w:p>".repeat(100_000)));
+    let zip = make_zip(&[("word/document.xml", &deep)]);
+    assert!(bh_excel::docx::read(&zip).is_err());
+    assert!(bh_excel::text_extract::extract_document_text(&zip, None).is_err());
+    let row = format!("<w:tr>{}</w:tr>", r#"<w:tc><w:tcPr><w:gridSpan w:val="1024"/></w:tcPr></w:tc>"#.repeat(4));
+    let wide = body(&format!("<w:tbl>{}</w:tbl>", row.repeat(2000)));
+    assert!(bh_excel::docx::read(&make_zip(&[("word/document.xml", &wide)])).is_err());
+    let xlsx = make_zip(&[
+        ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#),
+        ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+        ("xl/workbook.xml", &("<workbook>".to_string() + &"<a>".repeat(100_000))),
+    ]);
+    assert!(bh_excel::from_bytes(&xlsx).is_err());
 }

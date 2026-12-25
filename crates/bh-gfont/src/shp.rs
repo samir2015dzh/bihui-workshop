@@ -623,7 +623,9 @@ fn eval_shp_tokens(
                 }
             }
             9 => {
-                while i + 1 < tokens.len() {
+                // 一条指令里可以有几十万对：每对都算一步，免得坏文件借子形状反复展开撑爆内存
+                while i + 1 < tokens.len() && *steps_left > 0 {
+                    *steps_left -= 1;
                     let rx = tokens[i];
                     let ry = tokens[i + 1];
                     i += 2;
@@ -717,7 +719,8 @@ fn eval_shp_tokens(
                 }
             }
             13 => {
-                while i + 1 < tokens.len() {
+                while i + 1 < tokens.len() && *steps_left > 0 {
+                    *steps_left -= 1;
                     let rx = tokens[i];
                     let ry = tokens[i + 1];
                     i += 2;

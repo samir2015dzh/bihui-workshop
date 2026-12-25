@@ -14,6 +14,8 @@ pub enum Kind {
     Rule { w: f64, h: f64 },
     /// 单笔线段（如 `\cancel` 斜线），相对图元 (x, y) 从 (0, 0) 到 (dx, dy)。
     Line { dx: f64, dy: f64 },
+    /// 一个完整的字符（拼接的括号、箭头也算一个），手写时整个换成单线笔画。
+    Char { c: char, items: Vec<Item> },
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,12 @@ impl MBox {
 
     fn rule(x: f64, y: f64, w: f64, h: f64) -> Item {
         Item { kind: Kind::Rule { w, h }, x, y }
+    }
+
+    /// 标上这是哪个字符。
+    fn of(mut self, c: char) -> MBox {
+        self.items = vec![Item { kind: Kind::Char { c, items: self.items }, x: 0.0, y: 0.0 }];
+        self
     }
 
     fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> Item {
@@ -131,7 +139,7 @@ impl Layout<'_> {
 
     fn char_box(&self, c: char, style: Style) -> Result<MBox> {
         let (font, gid) = self.f.lookup(c).ok_or_else(|| format!("字体里没有字符 {c}"))?;
-        Ok(self.glyph_box(font, gid, self.sc(style)))
+        Ok(self.glyph_box(font, gid, self.sc(style)).of(c))
     }
 
     fn text_box(&self, s: &str, style: Style) -> Result<MBox> {
@@ -262,8 +270,8 @@ impl Layout<'_> {
                 b.items.clear();
                 (Class::Ord, b)
             }
-            Node::Matrix { rows, align, left, right, array } => {
-                let m = self.matrix(rows, align, *array, style)?;
+            Node::Matrix { rows, left, right, array, gaps, cols } => {
+                let m = self.matrix(rows, *array, gaps, cols, style)?;
                 if left.is_some() || right.is_some() {
                     (Class::Inner, self.wrap_delims(m, *left, *right, style)?)
                 } else {
@@ -327,6 +335,10 @@ impl Layout<'_> {
 
     /// 竖向可伸缩字形：先挑够高的变体，不够就拼接，都不行就把最大的变体拉高。
     fn stretchy(&self, c: char, target: f64, style: Style) -> Result<MBox> {
+        Ok(self.stretchy_raw(c, target, style)?.of(c))
+    }
+
+    fn stretchy_raw(&self, c: char, target: f64, style: Style) -> Result<MBox> {
         let sc = self.sc(style);
         let (font, gid) = self.f.lookup(c).ok_or_else(|| format!("字体里没有字符 {c}"))?;
         if font != FontId::Math {
@@ -366,6 +378,10 @@ impl Layout<'_> {
 
     /// 横向可伸缩字形（用于 `\xrightarrow`、`\overbrace`、`\underbrace`、`\overrightarrow`）。
     fn stretchy_horiz(&self, c: char, target: f64, style: Style) -> Result<MBox> {
+        Ok(self.stretchy_horiz_raw(c, target, style)?.of(c))
+    }
+
+    fn stretchy_horiz_raw(&self, c: char, target: f64, style: Style) -> Result<MBox> {
         let sc = self.sc(style);
         let (font, gid) = self.f.lookup(c).ok_or_else(|| format!("字体里没有字符 {c}"))?;
         if font != FontId::Math {
@@ -493,7 +509,7 @@ impl Layout<'_> {
         let (font, gid) = self.f.lookup(c).ok_or_else(|| format!("字体里没有字符 {c}"))?;
         let g = if style == Style::D && font == FontId::Math {
             let mut min = self.f.cu(|c| c.display_operator_min_height());
-            // 积分号：Cambria Math 的陈列最小高度只有约 1.2em，TeX/原实现的陈列积分约 2.2em，按后者取，外观才接近原版
+            // 积分号：Cambria Math 的陈列最小高度只有约 1.2em，TeX/原实现的陈列积分约 2.2em，按后者取，外观才接近原实现
             if matches!(c, '∫' | '∬' | '∭' | '∮') {
                 min = min.max(2.0);
             }
@@ -501,7 +517,7 @@ impl Layout<'_> {
         } else {
             gid
         };
-        let mut b = self.glyph_box(font, g, sc);
+        let mut b = self.glyph_box(font, g, sc).of(c);
         let axis = self.f.c(|c| c.axis_height()) * sc;
         let shift = (b.h - b.d) / 2.0 - axis;
         b.shift_y(-shift);
@@ -623,7 +639,7 @@ impl Layout<'_> {
                         gid = v;
                     }
                 }
-                let a = self.glyph_box(font, gid, sc);
+                let a = self.glyph_box(font, gid, sc).of(*c);
                 let acc_attach = f.top_accent(font, gid) * sc;
                 let base_attach = match body {
                     [Node::Char { c: bc, .. }] => f.lookup(*bc).map(|(bf, bg)| f.top_accent(bf, bg) * sc).unwrap_or(b.w / 2.0),
@@ -770,8 +786,12 @@ impl Layout<'_> {
         Ok(out)
     }
 
-    fn matrix(&self, rows: &[Vec<Vec<Node>>], align: &[char], array: bool, style: Style) -> Result<MBox> {
-        let cs = if style <= Style::T { Style::T } else { style };
+    fn matrix(&self, rows: &[Vec<Vec<Node>>], array: bool, gaps: &[f64], lines: &crate::parse::Columns, style: Style) -> Result<MBox> {
+        let cs = match style {
+            Style::D | Style::T if lines.display => Style::D,
+            Style::D => Style::T,
+            s => s,
+        };
         let sc = self.sc(style);
         let cells: Vec<Vec<MBox>> = rows.iter().map(|r| r.iter().map(|c| self.list(c, cs, false)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
         let ncol = cells.iter().map(Vec::len).max().unwrap_or(0);
@@ -783,27 +803,48 @@ impl Layout<'_> {
         }
         // 支柱：行距 1.2em 的 70% / 30%
         let (sh, sd) = (0.84 * sc, 0.36 * sc);
-        let sep = 1.0 * sc;
+        // 第 `j` 列前面空多少：`aligned` 只在一对和一对之间留
+        let sep = |j: usize| if lines.pairs && j % 2 == 1 { 0.0 } else { sc };
+        let left = |n: usize| (1..n).map(sep).sum::<f64>();
+        let jot = if lines.display { 0.3 * sc } else { 0.0 };
         let outer = if array { 0.5 * sc } else { 0.0 };
-        let total_w = outer * 2.0 + colw.iter().sum::<f64>() + sep * (ncol.saturating_sub(1)) as f64;
+        let total_w = outer * 2.0 + colw.iter().sum::<f64>() + left(ncol);
         let mut out = MBox { w: total_w, ..Default::default() };
         let mut y = 0.0;
-        for r in &cells {
+        // 每一行的上边在哪；最后再加一条底边
+        let mut tops = Vec::new();
+        for (ri, r) in cells.iter().enumerate() {
+            tops.push(y);
+            if ri > 0 {
+                // 上一行后面 `\\[2mm]` 写的额外行距
+                y -= gaps.get(ri - 1).copied().unwrap_or(0.0) * sc + jot;
+            }
             let h = r.iter().map(|c| c.h).fold(sh, f64::max);
             let d = r.iter().map(|c| c.d).fold(sd, f64::max);
             y -= h;
             let mut x = outer;
             for (j, c) in r.iter().enumerate() {
-                let a = align.get(j).copied().unwrap_or('c');
+                let a = lines.align.get(j).copied().unwrap_or('c');
                 let dx = match a {
                     'l' => 0.0,
                     'r' => colw[j] - c.w,
                     _ => (colw[j] - c.w) / 2.0,
                 };
                 out.place(c, x + dx, y);
-                x += colw[j] + sep;
+                x += colw[j] + sep(j + 1);
             }
             y -= d;
+        }
+        tops.push(y);
+        let t = self.f.c(|c| c.fraction_rule_thickness()) * sc;
+        for &j in &lines.cols {
+            // 列中间的线画在两列的空当正中，两头的贴着边
+            let x = if j == 0 { 0.0 } else if j >= ncol { total_w - t } else { outer + colw[..j].iter().sum::<f64>() + left(j) + sep(j) / 2.0 - t / 2.0 };
+            out.items.push(MBox::rule(x, y, t, -y));
+        }
+        for &i in &lines.rows {
+            let at = tops[i.min(tops.len() - 1)];
+            out.items.push(MBox::rule(0.0, at - t / 2.0, total_w, t));
         }
         // 整体按轴居中
         let axis = self.f.c(|c| c.axis_height()) * sc;

@@ -2,7 +2,7 @@
 //!
 //! 标准流程（Rust 照着走，随机数消耗顺序也一样）：
 //! 1. 载入模板：列宽、行高、文字 `data[行][列]`、合并区域、每格排版参数 `infos[列][行]`（没有就都复制元素的）。
-//! 2. 后台线程 `g.run`：按行优先把每格文字排一遍（用格子自己的排版参数原样排），随后 `i()`
+//! 2. 后台线程按行优先把每格文字排一遍（用格子自己的排版参数原样排），随后 `i()`
 //!    按列优先再排一遍：合并区域按合并后的宽高排（排版参数的页宽页高被改成格子尺寸），被合并的格子会把
 //!    左上角那格再排一次；每次排完按格子的旋转角转一下，再各抽一次 X、Y 对齐偏移的随机数。最终用第二遍的结果。
 //! 3. 绘制时（`c(Graphics2D, false)`，列优先）定每格文字的位置（左/右对齐贴顶，居中则上下左右居中），
@@ -12,7 +12,7 @@
 use bh_config::model::{ContentAlign, PageInfo};
 use bh_config::template::Element;
 use bh_config::{from_value_with, DefaultConfig};
-use bh_gcode::Path;
+use bh_gcode::{Path, Src, SrcKind};
 use serde_json::Value;
 
 use crate::geom::{self, Rect};
@@ -49,8 +49,36 @@ impl Default for Rect {
     }
 }
 
-fn find_merge(ranges: &[Merge], col: usize, row: usize) -> Option<Merge> {
-    ranges.iter().copied().find(|m| col >= m.a && col <= m.c && row >= m.b && row <= m.d)
+/// 每格落在哪个合并块里；同一格落在几块里时算最前面那块。
+struct Merges {
+    ranges: Vec<Merge>,
+    owner: Vec<u32>,
+    nrow: usize,
+}
+
+impl Merges {
+    fn new(ranges: Vec<Merge>, ncol: usize, nrow: usize) -> Merges {
+        let mut owner = vec![u32::MAX; ncol * nrow];
+        // 合并块正常不重叠；坏文件里几万块叠在一起时，填够格子总数的 4 倍就停
+        let mut left = owner.len() * 4;
+        'fill: for (i, m) in ranges.iter().enumerate() {
+            for c in m.a..=m.c {
+                for r in m.b..=m.d {
+                    if left == 0 {
+                        break 'fill;
+                    }
+                    left -= 1;
+                    let o = &mut owner[c * nrow + r];
+                    *o = (*o).min(i as u32);
+                }
+            }
+        }
+        Merges { ranges, owner, nrow }
+    }
+
+    fn at(&self, col: usize, row: usize) -> Option<Merge> {
+        self.ranges.get(self.owner[col * self.nrow + row] as usize).copied()
+    }
 }
 
 /// 载入并排好一个表格元素，返回局部像素坐标的路径（）。
@@ -68,12 +96,14 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
         .unwrap_or_default();
     let nrow = data.len();
     let ncol = data.iter().map(Vec::len).max().unwrap_or(0);
+    // 合并区域裁到表格里：右下角超出最后一列/行时，画边框只在 m.c == 列、m.d == 行 那一格画右边和下边，
+    // 越界的那一边永远轮不到，外框缺右边或下边。整个在表外的区域丢掉
     let ranges: Vec<Merge> = x
         .get("cellRange")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|r| {
+        .filter_map(|r| {
             let n = |k: &str| {
                 r.get(k)
                     .and_then(Value::as_i64)
@@ -82,11 +112,15 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
             };
             let fc = n("firstCol");
             let fr = n("firstRow");
-            let lc = n("lastCol").max(fc);
-            let lr = n("lastRow").max(fr);
-            Merge { a: fc, b: fr, c: lc, d: lr }
+            if fc >= ncol || fr >= nrow {
+                return None;
+            }
+            let lc = n("lastCol").max(fc).min(ncol - 1);
+            let lr = n("lastRow").max(fr).min(nrow - 1);
+            Some(Merge { a: fc, b: fr, c: lc, d: lr })
         })
         .collect();
+    let merges = Merges::new(ranges, ncol, nrow);
     let border = x.get("outputBorder").and_then(Value::as_bool).unwrap_or(false);
 
     // 每格排版参数 infos[列][行]；没有就复制元素的
@@ -94,23 +128,29 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
         Some(v) => from_value_with(v.clone(), PageInfo::defaults(d))?,
         None => PageInfo::defaults(d),
     };
-    let mut infos: Vec<Vec<PageInfo>> = vec![vec![base.clone(); nrow]; ncol];
+    // 字体换名每次要把整个字库目录比一遍，大表里几千格用的却是同几种参数：同样的只算一次
+    let mut resolve = |p: &mut PageInfo| {
+        if let Some(n) = &p.font_path {
+            p.font_path = Some(ctx.fonts.resolve_missing(n));
+        }
+    };
+    let mut plain = base.clone();
+    resolve(&mut plain);
+    let mut infos: Vec<Vec<PageInfo>> = vec![vec![plain; nrow]; ncol];
+    let mut last: Option<(&Value, PageInfo)> = None;
     if let Some(arr) = x.get("infos").and_then(Value::as_array) {
         for (c, col) in arr.iter().enumerate().take(ncol) {
             for (r, v) in col.as_array().into_iter().flatten().enumerate().take(nrow) {
-                infos[c][r] = from_value_with(v.clone(), PageInfo::defaults(d))?;
+                if let Some((_, p)) = last.as_ref().filter(|(k, _)| *k == v) {
+                    infos[c][r] = p.clone();
+                    continue;
+                }
+                let mut p: PageInfo = from_value_with(v.clone(), PageInfo::defaults(d))?;
+                resolve(&mut p);
+                infos[c][r] = p.clone();
+                last = Some((v, p));
             }
         }
-    }
-    for col in &mut infos {
-        for p in col {
-            if let Some(n) = &p.font_path {
-                p.font_path = Some(ctx.fonts.resolve_missing(n));
-            }
-        }
-    }
-    if let Some(n) = &base.font_path {
-        let _ = ctx.fonts.resolve_missing(n);
     }
 
     // 列宽（缺省 50）、行高（缺省 30；后面的列都照第一列）
@@ -140,7 +180,7 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
 
     // 第二遍（i()）：列优先，按合并后的尺寸排
     let merged_size = |cells: &Vec<Vec<Cell>>, col: usize, row: usize| -> (f32, f32) {
-        let (nc, nr) = match find_merge(&ranges, col, row) {
+        let (nc, nr) = match merges.at(col, row) {
             Some(m) => (m.c.saturating_sub(m.a).saturating_add(1), m.d.saturating_sub(m.b).saturating_add(1)),
             None => (1, 1),
         };
@@ -157,7 +197,7 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
     };
     for col in 0..ncol {
         for row in 0..nrow {
-            let m = find_merge(&ranges, col, row);
+            let m = merges.at(col, row);
             let (ac, ar) = m.map_or((col, row), |m| (m.a, m.b));
             if ac == col && ar == row {
                 cells[ac][ar].text = data.get(row).and_then(|r_vec| r_vec.get(col)).cloned().flatten();
@@ -195,7 +235,7 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
         let mut y0 = 0.0f32;
         for row in 0..nrow {
             let ch = cells[col][row].h;
-            let m = find_merge(&ranges, col, row);
+            let m = merges.at(col, row);
             match m {
                 Some(m) => {
                     if m.a == col {
@@ -230,9 +270,11 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
                 let (w, h) = merged_size(&cells, col, row);
                 let cell = &cells[col][row];
                 let e = cell.bounds;
+                // 转过角度的字左边不在 0：横向也要减掉左边界，不然整个跑到格子左边去
+                let ea = if infos[col][row].rotation != 0.0 { e.a } else { 0.0 };
                 let (px, py) = match infos[col][row].content_align.unwrap_or(ContentAlign::Center) {
-                    ContentAlign::Left => (x0, y0 - e.b),
-                    ContentAlign::Center => (x0 + (w - e.c) / 2.0, y0 + (h - e.d - e.b) / 2.0),
+                    ContentAlign::Left => (x0 - ea, y0 - e.b),
+                    ContentAlign::Center => (x0 + (w - e.c - ea) / 2.0, y0 + (h - e.d - e.b) / 2.0),
                     ContentAlign::Right => (x0 + (w - e.c), y0 - e.b),
                 };
                 let cell = &mut cells[col][row];
@@ -248,25 +290,26 @@ pub fn load_sheet(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Vec<
     let mut out = Vec::new();
     for row in 0..nrow {
         for col in 0..ncol {
-            let anchor = find_merge(&ranges, col, row).is_none_or(|m| m.a == col && m.b == row);
+            let anchor = merges.at(col, row).is_none_or(|m| m.a == col && m.b == row);
             let cell = &cells[col][row];
             if let (true, Some(gl)) = (anchor, &cell.glyphs) {
                 for p in gl {
                     let mut p = p.clone();
                     geom::translate(&mut p, cell.pos_x, cell.pos_y);
+                    p.src.cell = (row * ncol + col) as u32;
                     out.push(p);
                 }
             }
         }
     }
     if border {
+        frame.src = Src::new(SrcKind::Border, 0);
         out.push(frame);
     }
     Ok(out)
 }
 
 /// 导入表格后新建元素时定格子尺寸：里 `c == true` 的分支（表格编辑对话框「确定」→
-/// `f.a(j, pageInfo, true)`）。
 ///
 /// 先按行优先把每格文字用 `info`（页宽页高 = 画布）排一遍，然后
 /// - 行高：`heights[行] > 0` 就用它，否则用「全表最高的那格文字 + 10」（全表共用一个值，至少 5 + 10）；
@@ -338,7 +381,9 @@ pub fn imported_element(
     info: &PageInfo,
 ) -> Element {
     let nrow = data.len();
-    let ncol = data.first().map_or(0, Vec::len);
+    // 列数取最长的一行：批量导出（batch_export_sheets、bh-desk 预检）拿每张表最长一行和这个数比，
+    // 这里只取第一行时，第一行比后面短的表会被全部判成「行列不符」跳过。导入的数据每行已补齐，两种取法结果一样
+    let ncol = data.iter().map(Vec::len).max().unwrap_or(0);
     let pi = serde_json::to_value(info).unwrap();
     let data_json = serde_json::to_value(data).unwrap();
     let ranges: Vec<Value> = merges
@@ -428,7 +473,9 @@ pub fn batch_export_sheets(
     for (idx, table_data) in sheets_data.iter().enumerate() {
         let rows = table_data.len();
         let cols = table_data.iter().map(Vec::len).max().unwrap_or(0);
-        if rows != want_rows || cols != want_cols {
+        // 0 行或 0 列的表（空工作表的占位、模板表格缺 row/col/allData 时模板算出来的 0×0）都算不符：
+        // 以前模板缺这几个键时 0×0 的空表正好「相符」，每张空表都导出一份只有别的元素的 G-code
+        if rows == 0 || cols == 0 || rows != want_rows || cols != want_cols {
             result.skipped_mismatch += 1;
             continue;
         }
@@ -462,4 +509,72 @@ pub fn batch_export_sheets(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fontlib::FontLib;
+    use crate::rng::Rngs;
+    use bh_config::model::FontsSetData;
+
+    /// 合并区域右下角超出表格：裁到表格里，外框四边都画（以前右边、下边缺）。
+    #[test]
+    fn merge_beyond_table_still_closes_frame() {
+        let d = DefaultConfig::default();
+        let el: Element = serde_json::from_value(serde_json::json!({
+            "type": "sheet", "x": 0.0, "y": 0.0,
+            "cellWidth": [50.0, 40.0], "cellHeight": [30.0, 20.0],
+            "data": [[null, null], [null, null]],
+            "cellRange": [{"firstCol": 0, "firstRow": 0, "lastCol": 5, "lastRow": 9}, {"firstCol": 7, "firstRow": 0, "lastCol": 8, "lastRow": 1}],
+            "outputBorder": true
+        }))
+        .unwrap();
+        let fs = FontsSetData::defaults(&d);
+        let mut fonts = FontLib::empty();
+        let mut rng = Rngs::with_seed(1);
+        let mut ctx = Ctx { fonts: &mut fonts, rng: &mut rng, fs: &fs, dpi: 96 };
+        let out = load_sheet(&mut ctx, &el, &d).unwrap();
+        let frame = out.iter().find(|p| p.src.kind == SrcKind::Border).expect("有边框");
+        // 收集画线的线段
+        let mut segs = Vec::new();
+        let mut last = (0.0f32, 0.0f32);
+        for (ty, x, y) in frame.iter() {
+            if ty == bh_gcode::LINE {
+                segs.push((last, (x, y)));
+            }
+            last = (x, y);
+        }
+        let has = |a: (f32, f32), b: (f32, f32)| segs.iter().any(|&(p, q)| (p == a && q == b) || (p == b && q == a));
+        // 整张表合成一格：右边 x = 90 的两段、下边 y = 50 的两段都要有
+        assert!(has((90.0, 0.0), (90.0, 30.0)) && has((90.0, 30.0), (90.0, 50.0)), "右边缺了");
+        assert!(has((0.0, 50.0), (50.0, 50.0)) && has((50.0, 50.0), (90.0, 50.0)), "下边缺了");
+    }
+
+    /// 转过 90 度的字还在自己的格子里（以前横向没减左边界，整个跑到左边一格去）。
+    #[test]
+    fn rotated_text_stays_in_its_cell() {
+        let dir = crate::testkit::font_dir("sheetrot", "转角");
+        let d = DefaultConfig::default();
+        for align in ["Left", "Center", "Right"] {
+            for rot in [90.0, -90.0, 180.0] {
+                let el: Element = serde_json::from_value(serde_json::json!({
+                    "type": "sheet", "x": 0.0, "y": 0.0,
+                    "cellWidth": [200.0, 200.0], "cellHeight": [200.0],
+                    "data": [[null, "转角"]], "outputBorder": false,
+                    "infos": [[{}], [{"rotation": rot, "contentAlign": align, "fontPath": ["test.gfont"], "fontSize": 90.0, "lineGap": 8.0, "leftGap": 0.0, "rightGap": 0.0, "topGap": 0.0, "bottomGap": 0.0}]],
+                }))
+                .unwrap();
+                let fs = FontsSetData::defaults(&d);
+                let mut fonts = FontLib::open(&dir).unwrap();
+                let mut rng = Rngs::with_seed(1);
+                let mut ctx = Ctx { fonts: &mut fonts, rng: &mut rng, fs: &fs, dpi: 96 };
+                let out = load_sheet(&mut ctx, &el, &d).unwrap();
+                let xs: Vec<f32> = out.iter().filter(|p| p.src.kind != SrcKind::Border).flat_map(|p| p.iter().map(|q| q.1).collect::<Vec<_>>()).collect();
+                let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |a, x| (a.0.min(*x), a.1.max(*x)));
+                assert!(!xs.is_empty() && lo >= 190.0 && hi <= 410.0, "{align} {rot}：{lo}～{hi}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

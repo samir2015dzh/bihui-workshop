@@ -1,0 +1,552 @@
+// 控件库：按钮、输入框、下拉、分段、勾选、滑块、滚动区等，尺寸照抄 styles.css。
+import { T, U } from "theme.slint";
+
+export component Ico inherits Image {
+  in property <length> s: 14px;
+  in property <color> c: T.text;
+  width: s;
+  height: s;
+  colorize: c;
+}
+
+export component Tap inherits TouchArea {
+  in property <string> tip;
+  mouse-cursor: self.enabled ? pointer : default;
+  pointer-event(e) => { if (e.kind == PointerEventKind.down) { U.tip = ""; U.blur(); } }
+  changed has-hover => {
+    if (self.has-hover && tip != "") {
+      U.tip-x = self.absolute-position.x;
+      U.tip-y = self.absolute-position.y + self.height + 6px;
+      U.tip = tip;
+    } else if (U.tip == tip) { U.tip = ""; }
+  }
+}
+
+// 按钮变灰时盖在上面：点不动，但鼠标放上去照样说明为什么（禁用的 TouchArea 收不到悬停）
+export component Why inherits TouchArea {
+  in property <string> tip;
+  mouse-cursor: default;
+  changed has-hover => {
+    if (self.has-hover) {
+      U.tip-x = self.absolute-position.x;
+      U.tip-y = self.absolute-position.y + self.height + 6px;
+      U.tip = tip;
+    } else if (U.tip == tip) { U.tip = ""; }
+  }
+}
+
+// st：0 普通 1 主色 2 浅主色 3 危险 4 警示；sz：0 常规 1 小 2 更小 3 插入小按钮
+export component Btn inherits Rectangle {
+  in property <string> t;
+  in property <image> ico;
+  in property <length> ico-s: 0px;
+  in property <bool> ico-end;
+  in property <int> st;
+  in property <int> sz;
+  in property <bool> off;
+  in property <string> tip;
+  in property <length> h: sz == 3 ? 27px : sz == 2 ? 23px : sz == 1 ? 26px : 29px;
+  in property <length> px: sz == 3 ? 4px : sz == 2 ? 8px : sz == 1 ? 10px : 12px;
+  in property <angle> spin;
+  callback clicked;
+  property <color> fg: st == 1 ? white : st == 2 ? T.accent-text : st == 3 ? T.danger : st == 4 ? T.warn : T.text;
+  height: h;
+  vertical-stretch: 0;
+  border-radius: sz >= 2 ? 6px : sz == 1 ? 7px : 8px;
+  border-width: 1px;
+  opacity: off ? 0.42 : 1;
+  border-color: st == 1 ? T.accent : st == 2 ? T.accent-border : st == 3 ? T.line.mix(T.danger, 65%)
+    : ta.has-hover && !off ? (st == 4 ? #d9770659 : T.line-strong) : T.fieldline;
+  background: st == 1 ? T.accent : ta.has-hover && !off ? (st == 2 ? T.accent-med : st == 3 ? T.danger-soft : st == 4 ? #d977061a : T.field-hover)
+    : st == 2 ? T.accent-soft : T.panel;
+  animate background, border-color { duration: T.still ? 0ms : 160ms; easing: ease; }
+  drop-shadow-blur: st == 1 ? (ta.has-hover ? 12px : 8px) : 0px;
+  drop-shadow-offset-y: st == 1 ? (ta.has-hover ? 4px : 2px) : 0px;
+  drop-shadow-color: st == 1 ? T.accent.with-alpha(28%) : transparent;
+  transform-scale: ta.pressed ? 0.96 : 1;
+  animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  ta := Tap { tip: root.tip; enabled: !off; clicked => { root.clicked(); } }
+  HorizontalLayout {
+    padding-left: px; padding-right: px; spacing: 5px; alignment: center;
+    if ico-s > 0px && !ico-end: VerticalLayout { alignment: center; Ico { s: ico-s; source: ico; c: fg; transform-rotation: spin; } }
+    if t != "": Text { text: t; font-size: sz == 2 ? 11px : sz == 1 || sz == 3 ? 11.5px : 12px; color: fg; font-weight: st == 1 || st == 2 ? 600 : 500; vertical-alignment: center; }
+    if ico-s > 0px && ico-end: VerticalLayout { alignment: center; Ico { s: ico-s; source: ico; c: fg; } }
+  }
+  if off && tip != "": Why { tip: root.tip; }
+}
+
+// 悬浮条按钮 .tool-btn
+export component Tool inherits Rectangle {
+  in property <image> i;
+  in property <string> t;
+  in property <bool> on;
+  in property <bool> ac;
+  in property <bool> pill;
+  in property <bool> danger;
+  in property <bool> off;
+  in property <string> tip;
+  in property <length> s: t == "" ? 15px : 14px;
+  in property <length> box: 28px;
+  callback clicked;
+  property <color> fg: pill ? white : danger ? T.danger : on || ac ? T.accent-text : T.text;
+  // 同一条工具条上带字的和纯图标的一样高，悬停底色才齐
+  height: box;
+  min-width: t == "" ? box : l.preferred-width;
+  horizontal-stretch: 0;
+  border-radius: 8px;
+  opacity: off ? 0.42 : 1;
+  background: pill ? T.accent : on ? T.accent-soft : ta.has-hover && !off ? (danger ? T.danger-soft : T.field-hover) : transparent;
+  animate background { duration: T.still ? 0ms : 160ms; easing: ease; }
+  transform-scale: ta.pressed ? 0.93 : 1;
+  animate transform-scale { duration: 160ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  ta := Tap { tip: root.tip; enabled: !off; clicked => { root.clicked(); } }
+  l := HorizontalLayout {
+    padding-left: t == "" ? 0px : pill ? 11px : 8px; padding-right: self.padding-left; spacing: 5px; alignment: center;
+    VerticalLayout { alignment: center; Ico { source: i; s: root.s; c: fg; } }
+    if t != "": Text { text: t; font-size: 12px; font-weight: on || ac ? 600 : 400; color: fg; vertical-alignment: center; }
+  }
+  if off && tip != "": Why { tip: root.tip; }
+}
+
+// 顶栏图标按钮 .top-icon-btn
+export component TopBtn inherits Rectangle {
+  in property <image> i;
+  in property <bool> on;
+  in property <bool> boxed;
+  in property <string> tip;
+  callback clicked;
+  width: boxed ? 32px : 28px;
+  height: boxed ? 30px : 26px;
+  border-radius: boxed ? 8px : 6px;
+  border-width: boxed ? 1px : 0px;
+  border-color: ta.has-hover ? T.accent-border : T.line;
+  background: on ? T.panel : ta.has-hover ? T.field-hover : boxed ? T.field : transparent;
+  animate background, border-color { duration: T.still ? 0ms : 160ms; easing: ease; }
+  drop-shadow-blur: on ? 2px : 0px;
+  drop-shadow-offset-y: on ? 1px : 0px;
+  drop-shadow-color: on ? T.shadow-xs : transparent;
+  transform-scale: ta.pressed ? 0.9 : 1;
+  animate transform-scale { duration: 180ms; easing: cubic-bezier(0.34, 1.46, 0.64, 1); }
+  ta := Tap { tip: root.tip; clicked => { root.clicked(); } }
+  Ico { s: 15px; source: i; c: on || (boxed && ta.has-hover) ? T.accent-text : ta.has-hover ? T.text : T.muted; }
+}
+
+component Spin inherits Rectangle {
+  in property <image> i;
+  callback clicked;
+  TouchArea { clicked => { root.clicked(); } }
+  Ico { s: 8px; source: i; c: T.muted; }
+}
+
+export component Inp inherits Rectangle {
+  in property <string> v;
+  in property <string> ph;
+  in property <bool> num;
+  in property <bool> off;
+  in property <bool> live;
+  in property <bool> mid;
+  // 密码框：输入的字显示成圆点
+  in property <bool> secret;
+  // 一出来光标就在框里，原来的字选中
+  in property <bool> auto;
+  in property <float> step: 1;
+  in property <float> lo: -1000000000;
+  in property <float> hi: 1000000000;
+  in property <length> fs: 12px;
+  in property <length> px: 8px;
+  in property <length> r: 7px;
+  in property <string> fam;
+  in property <int> fw: 400;
+  // 1 改过 2 填错了（固件参数）
+  in property <int> mark;
+  in property <string> tip;
+  out property <bool> focused: ti.has-focus;
+  callback commit(string);
+  callback enter(string);
+  property <string> base;
+  function bump(d: float) {
+    if (off) { return; }
+    ti.text = Math.round(Math.clamp((ti.text.is-float() ? ti.text.to-float() : 0) + d * (step > 0 ? step : 1), lo, hi) * 1000) / 1000;
+    base = ti.text;
+    commit(ti.text);
+  }
+  function push() { if (ti.text != base) { base = ti.text; commit(ti.text); } }
+  // 打完回车或离开输入框时：数字框按上下限裁一下再交（上下箭头本来就裁，手打的以前原样交上去）。
+  // 边打边交（live）的时候不裁，不然想打 50 时刚打出的 5 就被拉到下限了。
+  function push-final() {
+    // 清空了、打的不是数：没改成，框里也变回原来的数。边打边交的框由窗口自己提示
+    if (num && !live && !ti.text.is-float()) { ti.text = v; base = v; return; }
+    if (num && ti.text.is-float()) {
+      if (ti.text.to-float() < lo) { ti.text = lo; }
+      else if (ti.text.to-float() > hi) { ti.text = hi; }
+    }
+    push();
+  }
+  public function clear() { ti.text = ""; base = ""; }
+  public function focus-in() { ti.focus(); ti.select-all(); }
+  height: 28px;
+  vertical-stretch: 0;
+  border-width: 1px;
+  border-radius: r;
+  opacity: off ? 0.52 : 1;
+  border-color: mark == 2 ? T.danger : ti.has-focus ? T.accent : T.fieldline;
+  background: mark == 1 ? T.accent-soft : mark == 2 ? T.danger-soft : ti.has-focus ? T.panel : hv.has-hover && !off ? T.field-hover : T.field;
+  drop-shadow-spread: ti.has-focus ? 3px : 0px;
+  drop-shadow-color: ti.has-focus ? T.accent-soft : transparent;
+  animate border-color, background { duration: T.still ? 0ms : 160ms; easing: ease; }
+  init => { ti.text = v; base = v; }
+  Timer { interval: 60ms; running: auto; triggered => { self.running = false; root.focus-in(); } }
+  changed v => { if (!ti.has-focus || ti.text == base) { ti.text = v; } base = v; }
+  // 数交上去以后 v 可能没变（换选到数一样的元素、没改成）：外面加一下 rev，框里换回真实的数
+  in property <int> rev;
+  changed rev => { if (!ti.has-focus || ti.text == base) { ti.text = v; base = v; } }
+  hv := TouchArea {
+    mouse-cursor: off ? not-allowed : text;
+    clicked => { if (!off) { ti.focus(); } }
+    changed has-hover => {
+      if (self.has-hover && tip != "") {
+        U.tip-x = self.absolute-position.x;
+        U.tip-y = self.absolute-position.y + self.height + 6px;
+        U.tip = tip;
+      } else if (U.tip == tip) { U.tip = ""; }
+    }
+    box := Rectangle {
+      x: px; width: parent.width - 2 * px; clip: true;
+      if ti.text == "" && ti.preedit-text == "": Text { x: 0; text: ph; font-size: fs; color: T.muted; height: 100%; vertical-alignment: center; }
+      ti := TextInput {
+        property <length> cx;
+        x: mid ? 0px : min(0px, max(box.width - self.width - self.text-cursor-width, cx));
+        width: mid ? box.width : max(box.width - self.text-cursor-width, self.preferred-width);
+        height: 100%;
+        input-type: secret ? InputType.password : InputType.text;
+        font-size: fs; font-family: fam; font-weight: mark == 1 ? 600 : fw; color: mark == 1 ? T.accent-text : T.text;
+        vertical-alignment: center; horizontal-alignment: mid ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
+        selection-background-color: T.accent.with-alpha(30%); selection-foreground-color: T.text;
+        enabled: !off;
+        cursor-position-changed(p) => {
+          if (p.x + cx < 0px) { cx = -p.x; }
+          else if (p.x + cx > box.width - self.text-cursor-width) { cx = box.width - p.x - self.text-cursor-width; }
+        }
+        edited => { if (live) { push(); } }
+        accepted => { push-final(); enter(self.text); }
+        key-pressed(e) => {
+          if (num && e.text == Key.UpArrow) { bump(1); return accept; }
+          if (num && e.text == Key.DownArrow) { bump(-1); return accept; }
+          // 在输入框里打字时，画布的克隆、成组快捷键不往外传；Esc 只是离开输入框
+          if (e.modifiers.control && (e.text == "d" || e.text == "D" || e.text == "g" || e.text == "G")) { return accept; }
+          if (e.text == Key.Escape) { U.blur(); return accept; }
+          reject
+        }
+        changed has-focus => { if (!self.has-focus) { push-final(); } }
+      }
+    }
+    if num && !off && !mid && hv.has-hover: Rectangle {
+      x: parent.width - 16px; width: 14px; y: 2px; height: parent.height - 4px; border-radius: 4px; background: T.field-hover;
+      VerticalLayout {
+        Spin { i: @image-url("icons/arrowUp.svg"); clicked => { bump(1); } }
+        Spin { i: @image-url("icons/arrowDown.svg"); clicked => { bump(-1); } }
+      }
+    }
+  }
+}
+
+export component HThumb inherits Rectangle {
+  in property <length> view;
+  in property <length> total;
+  in-out property <length> pos;
+  property <length> bar: max(24px, view * (view / max(total, 1px)));
+  height: 6px;
+  visible: total > view + 0.5px;
+  Rectangle {
+    x: (view - bar) * (-pos / max(total - view, 1px));
+    width: bar;
+    border-radius: 3px;
+    background: T.muted.with-alpha(ta.has-hover || ta.pressed ? 48% : 28%);
+    ta := TouchArea {
+      moved => { pos = Math.clamp(pos - (self.mouse-x - self.pressed-x) * ((total - view) / max(view - bar, 1px)), view - total, 0px); }
+    }
+  }
+}
+
+export component Thumb inherits Rectangle {
+  in property <length> view;
+  in property <length> total;
+  in-out property <length> pos;
+  property <length> bar: max(24px, view * (view / max(total, 1px)));
+  width: 6px;
+  visible: total > view + 0.5px;
+  Rectangle {
+    y: (view - bar) * (-pos / max(total - view, 1px));
+    height: bar;
+    border-radius: 3px;
+    background: T.muted.with-alpha(ta.has-hover || ta.pressed ? 48% : 28%);
+    ta := TouchArea {
+      moved => { pos = Math.clamp(pos - (self.mouse-y - self.pressed-y) * ((total - view) / max(view - bar, 1px)), view - total, 0px); }
+    }
+  }
+}
+
+export component Scroll inherits Rectangle {
+  in property <length> ch;
+  in property <length> bar-inset: 0px;
+  in-out property <length> pos <=> fl.content-y;
+  // 滚动条占掉的宽度：内容放不下时才有，和网页一样从内容宽度里扣
+  out property <length> sbw;
+  function fix() {
+    sbw = ch > root.height + 0.5px ? 6px : 0px;
+    if (fl.content-y < min(0px, root.height - ch)) { fl.content-y = min(0px, root.height - ch); } }
+  clip: true;
+  fl := Flickable {
+    interactive: false;
+    content-width: self.width;
+    content-height: max(ch, self.height);
+    @children
+  }
+  Thumb { x: parent.width - 6px - bar-inset; y: 0; height: parent.height; view: root.height; total: ch; pos <=> fl.content-y; }
+  init => { fix(); }
+  changed ch => { fix(); }
+  changed height => { fix(); }
+}
+
+export component Sel inherits Rectangle {
+  in property <[string]> opts;
+  in property <int> index;
+  in property <bool> off;
+  in property <length> fs: 12px;
+  in property <length> h: 30px;
+  callback pick(int);
+  height: h;
+  vertical-stretch: 0;
+  border-width: 1px;
+  border-radius: 7px;
+  opacity: off ? 0.52 : 1;
+  border-color: pop.is-open ? T.accent : T.fieldline;
+  background: ta.has-hover && !off ? T.field-hover : T.field;
+  animate border-color, background { duration: T.still ? 0ms : 160ms; easing: ease; }
+  ta := Tap { enabled: !off && opts.length > 0; clicked => { pop.show(); } }
+  Text { x: h < 28px ? 9px : 12px; width: parent.width - self.x - 20px; text: index >= 0 && index < opts.length ? opts[index] : ""; font-size: fs; color: T.text; overflow: elide; vertical-alignment: center; height: 100%; }
+  Path { x: parent.width - 14.8px; width: 11.9px; height: 7.9px; viewbox-width: 10; viewbox-height: 6; commands: "M0.9 0.9L5 5L9.1 0.9"; stroke: T.text; stroke-width: 1.9px; }
+  pop := PopupWindow {
+    x: 0; y: root.height + 1px; width: max(root.width, 60px); height: min(opts.length * 24px + 2px, 290px);
+    close-policy: close-on-click-outside;
+    Rectangle {
+      // 弹出时淡入一下，和菜单一致
+      property <float> k;
+      init => { self.k = 1; }
+      opacity: k;
+      animate k { duration: 120ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      background: T.panel; border-width: 1px; border-color: T.line-strong;
+      Scroll {
+        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; ch: opts.length * 24px;
+        for o[i] in opts: Rectangle {
+          x: 0; y: i * 24px; width: parent.width; height: 24px;
+          background: ot.has-hover ? T.accent : i == index ? T.accent-soft : transparent;
+          // 先报选了哪项再关：列表一关就销毁，关了再报会悄悄丢掉
+          ot := TouchArea { clicked => { root.pick(i); pop.close(); } }
+          Text { x: 9px; width: parent.width - 14px; height: 100%; text: o; font-size: max(fs, 11.5px); color: ot.has-hover ? white : T.text; overflow: elide; vertical-alignment: center; }
+        }
+      }
+    }
+  }
+}
+
+// 分段胶囊 .seg-control
+export component Seg inherits Rectangle {
+  in property <[string]> opts;
+  in property <int> index;
+  in property <bool> off;
+  callback pick(int);
+  height: 29px;
+  vertical-stretch: 0;
+  border-width: 1px; border-radius: 8px; border-color: T.fieldline; background: T.field;
+  HorizontalLayout {
+    padding: 3px; spacing: 2px;
+    for o[i] in opts: Rectangle {
+      horizontal-stretch: 1; preferred-width: 0; min-width: 0;
+      border-radius: 6px;
+      background: i == index ? T.panel : transparent;
+      drop-shadow-blur: i == index ? 2px : 0px; drop-shadow-offset-y: i == index ? 1px : 0px; drop-shadow-color: i == index ? T.shadow-xs : transparent;
+      animate background { duration: T.still ? 0ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+      sta := Tap { enabled: !off; clicked => { root.pick(i); } }
+      Text { text: o; font-size: 11.5px; font-weight: i == index ? 600 : 500; color: i == index ? T.accent-text : sta.has-hover ? T.text : T.muted; }
+    }
+  }
+}
+
+// 小分段 .seg-mini
+export component SegMini inherits Rectangle {
+  in property <[string]> opts;
+  in property <int> index;
+  callback pick(int);
+  height: 26px;
+  horizontal-stretch: 0;
+  border-width: 1px; border-radius: 7px; border-color: T.line; background: T.field;
+  HorizontalLayout {
+    padding: 3px; spacing: 1px;
+    for o[i] in opts: Rectangle {
+      border-radius: 5px;
+      background: i == index ? T.panel : transparent;
+      drop-shadow-blur: i == index ? 2px : 0px; drop-shadow-offset-y: i == index ? 1px : 0px; drop-shadow-color: i == index ? T.shadow-xs : transparent;
+      Tap { clicked => { root.pick(i); } }
+      HorizontalLayout { padding-left: 7px; padding-right: 7px; Text { text: o; font-size: 11px; font-weight: 600; color: i == index ? T.accent-text : T.muted; vertical-alignment: center; } }
+    }
+  }
+}
+
+export component Chk inherits Rectangle {
+  in property <string> t;
+  in property <bool> on;
+  in property <bool> off;
+  in property <length> fs: 12px;
+  in property <color> fg: T.text;
+  in property <string> tip;
+  callback toggled(bool);
+  height: t == "" ? 17px : 19px;
+  vertical-stretch: 0;
+  horizontal-stretch: 0;
+  opacity: off ? 0.5 : 1;
+  ta := Tap { tip: root.tip; enabled: !off; clicked => { root.toggled(!on); } }
+  HorizontalLayout {
+    spacing: t == "" ? 0px : 8px; padding-left: t == "" ? 0px : 4px; alignment: start;
+    VerticalLayout {
+      alignment: center;
+      Rectangle {
+        width: 13px; height: 13px; border-radius: 2.5px;
+        border-width: on ? 0px : 1px; border-color: T.dark ? (ta.has-hover ? #8f99aa : #5a657a) : ta.has-hover ? #4f4f4f : #767676; background: on ? T.accent : T.dark ? T.field : white;
+        if on: Path { width: 10.8px; height: 8.8px; viewbox-width: 9; viewbox-height: 7; commands: "M1 3.6L3.4 6L8 1"; stroke: white; stroke-width: 1.8px; }
+      }
+    }
+    if t != "": Text { text: t; font-size: fs; color: fg; vertical-alignment: center; }
+  }
+}
+
+// 管着一整片设置的总开关：整条都能点，开没开一眼看得出
+export component Switch inherits Rectangle {
+  in property <string> t;
+  in property <string> note;
+  in property <bool> on;
+  callback toggled(bool);
+  height: 42px; border-radius: 8px; border-width: 1px;
+  vertical-stretch: 0;
+  border-color: on ? T.accent-border : ta.has-hover ? T.accent : T.line-strong;
+  background: on ? T.accent-soft : ta.has-hover ? T.field-hover : T.field;
+  ta := Tap { clicked => { root.toggled(!on); } }
+  HorizontalLayout {
+    padding-left: 12px; padding-right: 12px; spacing: 11px;
+    VerticalLayout {
+      alignment: center;
+      Rectangle {
+        width: 38px; height: 21px; border-radius: 10.5px; background: on ? T.accent : T.dark ? #5a657a : #a7afbd;
+        animate background { duration: T.still ? 0ms : 160ms; }
+        Rectangle { x: on ? 19px : 2px; y: 2px; width: 17px; height: 17px; border-radius: 8.5px; background: white; animate x { duration: 160ms; easing: ease-out; } }
+      }
+    }
+    Text { text: t; font-size: 14px; font-weight: 700; color: T.text; vertical-alignment: center; }
+    Text { text: on ? "已打开" : "没打开"; font-size: 12px; font-weight: 600; color: on ? T.accent-text : T.muted; vertical-alignment: center; }
+    Text { text: note; font-size: 11.5px; color: T.muted; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
+  }
+}
+
+export component Range inherits Rectangle {
+  in property <float> v;
+  in property <float> lo: 0;
+  in property <float> hi: 100;
+  in property <float> step: 1;
+  in property <bool> off;
+  callback input(float);
+  callback commit(float);
+  property <float> cur;
+  property <bool> drag;
+  property <float> st: step > 0 ? step : 1;
+  function at(px: length) {
+    cur = Math.clamp(lo + Math.round((px - 8px) / (root.width - 16px) * (hi - lo) / st) * st, lo, hi);
+    input(cur);
+  }
+  height: 16px;
+  vertical-stretch: 0;
+  min-width: 40px;
+  init => { cur = v; }
+  changed v => { if (!drag) { cur = v; } }
+  Rectangle { x: 2px; width: parent.width - 4px; height: 6px; border-radius: 3px; background: T.dark ? #2b3342 : #efefef; border-width: 1px; border-color: T.dark ? #46516a : #b2b2b2; }
+  Rectangle { x: 2px; width: th.x + 6px; height: 6px; border-radius: 3px; background: T.accent; }
+  th := Rectangle { x: (parent.width - 16px) * Math.clamp((cur - lo) / max(hi - lo, 0.0001), 0, 1); width: 16px; height: 16px; border-radius: 8px; background: T.accent; }
+  TouchArea {
+    enabled: !off; mouse-cursor: pointer;
+    pointer-event(e) => {
+      if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { U.blur(); drag = true; at(self.mouse-x); }
+      if (e.kind == PointerEventKind.up && drag) { drag = false; commit(cur); }
+      if (e.kind == PointerEventKind.cancel) { drag = false; }
+    }
+    moved => { if (drag) { at(self.mouse-x); } }
+  }
+}
+
+export component Area inherits Rectangle {
+  in property <string> id;
+  in property <string> v;
+  in property <string> ph;
+  in property <length> fs: 12px;
+  in property <bool> ro;
+  in property <bool> mono;
+  // 撤销由程序自己记（导入、清空也能退回来），不用输入框自带的
+  in property <bool> own-undo;
+  callback edited(string);
+  property <int> seq: U.ins-seq;
+  property <int> cseq: U.cur-seq;
+  vertical-stretch: 0;
+  border-width: 1px; border-radius: 7px;
+  border-color: ti.has-focus ? T.accent : T.fieldline;
+  background: ti.has-focus ? T.panel : hv.has-hover ? T.field-hover : T.field;
+  drop-shadow-spread: ti.has-focus ? 3px : 0px;
+  drop-shadow-color: ti.has-focus ? T.accent-soft : transparent;
+  init => { ti.text = v; }
+  changed v => { if (v != ti.text) { ti.text = v; } }
+  changed seq => { if (U.ins-id == id) { U.act("ins." + id, ti.cursor-position-byte-offset + "," + ti.anchor-position-byte-offset); } }
+  changed cseq => { if (U.ins-id == id) { ti.focus(); ti.set-selection-offsets(U.cur-pos, U.cur-pos); } }
+  hv := TouchArea { mouse-cursor: text; clicked => { ti.focus(); } }
+  sc := Scroll {
+    x: 8px; y: 6px; width: parent.width - 9px; height: parent.height - 12px; ch: ti.preferred-height;
+    if ti.text == "" && ti.preedit-text == "": Text { x: 0; y: 0; text: ph; font-size: fs; color: T.muted; }
+    ti := TextInput {
+      x: 0; y: 0; width: sc.width - 6px; height: max(self.preferred-height, sc.height);
+      single-line: false; wrap: word-wrap; font-size: fs; font-family: mono ? T.mono : ""; color: T.text; line-height-factor: 1.17; read-only: ro;
+      selection-background-color: T.accent.with-alpha(30%); selection-foreground-color: T.text;
+      edited => { root.edited(self.text); }
+      key-pressed(e) => {
+        if (e.text == Key.Return && e.modifiers.control && self.preedit-text == "") { U.act("d.ctrl-enter", ""); return accept; }
+        if (own-undo && e.modifiers.control && self.preedit-text == "") {
+          if ((e.text == "z" || e.text == "Z") && !e.modifiers.shift) { U.act("s.t-undo", "1"); return accept; }
+          if (e.text == "z" || e.text == "Z" || e.text == "y" || e.text == "Y") { U.act("s.t-redo", "1"); return accept; }
+        }
+        reject
+      }
+      cursor-position-changed(p) => {
+        if (self.has-focus) {
+          if (p.y + sc.pos < 0px) { sc.pos = -p.y; }
+          else if (p.y + 20px + sc.pos > sc.height) { sc.pos = min(0px, sc.height - p.y - 20px); }
+        }
+      }
+    }
+  }
+}
+
+export component Glass inherits Rectangle {
+  in property <length> r: 12px;
+  in property <bool> big;
+  in property <length> b: 18px;
+  in property <color> line: T.line;
+  Rectangle {
+    border-radius: r; background: T.glass; backdrop-blur: b; border-width: 1px; border-color: line;
+    drop-shadow-blur: big ? 32px : 14px; drop-shadow-offset-y: big ? 12px : 4px; drop-shadow-color: big ? T.shadow-md : T.shadow-sm;
+    inner-shadow-offset-y: big ? 0px : 1px; inner-shadow-color: big ? transparent : T.glass-border;
+  }
+}
+
+export component Lbl inherits Text {
+  font-size: 11.5px; color: T.muted; font-weight: 500; vertical-alignment: center;
+}
+
+export component VSep inherits Rectangle {
+  width: 7px; height: 18px;
+  Rectangle { x: 3px; width: 1px; background: T.line; }
+}

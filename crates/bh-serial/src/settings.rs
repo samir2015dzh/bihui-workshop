@@ -59,7 +59,6 @@ pub enum GrblPenType {
 }
 
 impl GrblPenType {
-    /// 。
     pub fn from_java_name(s: &str) -> Option<Self> {
         Some(match s {
             "Servo" => Self::Servo,
@@ -90,7 +89,6 @@ impl GrblPenType {
     }
 }
 
-/// 。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrblSettings {
     /// `type`：`grbl_type`（兜底 Servo），properties 里是 Stepper。
@@ -248,7 +246,7 @@ fn marlin_settings_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r"M([0-9]+) X([0-9]*\.?[0-9]+) Y([0-9]*\.?[0-9]+) Z([0-9]*\.?[0-9]+) E([0-9]*\.?[0-9]+)*",
+            r"M([0-9]+) X([0-9]*\.?[0-9]+) Y([0-9]*\.?[0-9]+) Z([0-9]*\.?[0-9]+)(?: E([0-9]*\.?[0-9]+))?",
         )
         .expect("正则")
     })
@@ -270,10 +268,18 @@ impl MarlinSettings {
         let Some(m) = crate::javafmt::java_parse_int(&c[1]) else {
             return false;
         };
+        let old = match m {
+            92 => self.steps_per_unit,
+            201 => self.acc,
+            203 => self.velocity,
+            _ => [0.0; 4],
+        };
         let mut v = [0f32; 4];
         for (i, slot) in v.iter_mut().enumerate() {
             match c.get(i + 2).and_then(|g| g.as_str().parse::<f32>().ok()) {
                 Some(x) => *slot = x,
+                // 没有挤出机的固件不报 E：E 照原样（以前整行作废，三组一直是 0，保存时把没改的轴也按 0 写进 EEPROM）
+                None if i == 3 => *slot = old[3],
                 None => return false,
             }
         }
@@ -287,7 +293,6 @@ impl MarlinSettings {
     }
 }
 
-/// 。
 #[derive(Debug, Clone, PartialEq)]
 pub struct EbbSettings {
     /// `mmToSteps`：`mm_to_steps`（兜底 100）。
@@ -422,9 +427,9 @@ mod tests {
         assert_eq!(s.acc, [3000.0, 3000.0, 100.0, 10000.0]);
         // 其他 M 号：匹配上但不改字段
         assert!(s.parse_settings("M204 X1 Y2 Z3 E4"));
-        // 没有 E：标准 会抛 NPE，这里不更新
-        assert!(!s.parse_settings("M92 X1 Y2 Z3"));
-        assert_eq!(s.steps_per_unit, [80.0, 80.0, 400.0, 93.0]);
+        // 没有 E（没有挤出机）：X/Y/Z 照读，E 保持原样
+        assert!(s.parse_settings("M92 X1 Y2 Z3"));
+        assert_eq!(s.steps_per_unit, [1.0, 2.0, 3.0, 93.0]);
         // 负数匹配不上
         assert!(!s.parse_settings("M206 X-1 Y0 Z0 E0"));
     }

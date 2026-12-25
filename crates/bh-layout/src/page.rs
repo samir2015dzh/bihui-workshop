@@ -6,11 +6,11 @@
 use bh_config::model::{AxesData, FontsSetData, PageInfo, Position, WordContentFormat};
 use bh_config::template::{Element, ElementKind};
 use bh_config::{from_value_with, DefaultConfig};
-use bh_gcode::{Path, LINE, MOVE};
+use bh_gcode::{Path, Src, SrcKind, LINE, MOVE};
 
 use crate::fontlib::FontLib;
 use crate::geom;
-use crate::layout::{first_line_offset, indent_paragraphs, layout, Ctx};
+use crate::layout::{first_line_offset, indent_paragraphs, layout_checked, Ctx};
 use crate::rng::Rngs;
 
 #[derive(Debug)]
@@ -64,6 +64,12 @@ impl Placed {
 
 /// 载入一个文字框并排版（）。
 pub fn load_text(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Placed, Error> {
+    load_text_checked(ctx, el, d).map(|(p, _)| p)
+}
+
+/// 同 [`load_text`]，另外返回框里是不是装不下、有字被截掉了。
+/// 随机数消耗和 [`load_text`] 完全一样。
+pub fn load_text_checked(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<(Placed, bool), Error> {
     let mut pi: PageInfo = match &el.page_info {
         Some(v) => from_value_with(v.clone(), PageInfo::defaults(d))?,
         None => PageInfo::defaults(d),
@@ -86,10 +92,10 @@ pub fn load_text(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<Place
     // i()：先算首行缩进（会单独排一遍首行），再排全文
     let off = first_line_offset(ctx, &pi, &l, &fmt);
     let mut paths = Vec::new();
-    layout(ctx, &l, &pi, &mut paths, off);
+    let (_, truncated) = layout_checked(ctx, &l, &pi, &mut paths, off);
     // d.a(JSONObject)：旋转是累加到初值 0 上的 float
     let rotation = 0.0_f32 + el.rotation.unwrap_or(0.0) as f32;
-    Ok(Placed { x: el.x as f32, y: el.y as f32, rotation, paths })
+    Ok((Placed { x: el.x as f32, y: el.y as f32, rotation, paths }, truncated))
 }
 
 fn placed(el: &Element, paths: Vec<Path>) -> Placed {
@@ -117,6 +123,7 @@ pub fn load_vector(ctx: &Ctx, el: &Element) -> Placed {
         if closed {
             p.line_to(px(seg[0][0]), px(seg[0][1]));
         }
+        p.src = Src::new(SrcKind::Graphic, paths.len());
         paths.push(p);
     }
     placed(el, paths)
@@ -130,10 +137,12 @@ pub fn load_flow(ctx: &mut Ctx, el: &Element) -> Placed {
         _ => crate::flow::Diagram::default(),
     };
     let write_text = el.extra.get("writeText").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    let raw_lines = if write_text { diagram.to_rich_paths(ctx) } else { diagram.to_paths() };
+    // 框里的字标成文字（笔锋、选区按整字都认），框线和连线是图形
+    let raw_lines: Vec<(Vec<[f64; 2]>, crate::flow::Tag)> =
+        if write_text { diagram.to_rich_tagged(ctx) } else { diagram.to_paths().into_iter().enumerate().map(|(i, l)| (l, (SrcKind::Graphic, i as u32))).collect() };
     let px = |v: f64| ctx.mm2px(v as f32 * scale);
     let mut paths = Vec::new();
-    for line in raw_lines {
+    for (line, (kind, ch)) in raw_lines {
         if line.len() < 2 {
             continue;
         }
@@ -142,18 +151,21 @@ pub fn load_flow(ctx: &mut Ctx, el: &Element) -> Placed {
         for pt in &line[1..] {
             p.line_to(px(pt[0]), px(pt[1]));
         }
+        p.src = Src::new(kind, if kind == SrcKind::Graphic { paths.len() } else { ch as usize });
         paths.push(p);
     }
     placed(el, paths)
 }
 
-/// 数学公式元素：调用 `bh-formula` 生成毫米折线并转换为画布像素坐标（字号非法时默认 8mm）。
-/// 若表达式有语法错误或系统缺少 Cambria Math 字体，则返回空路径元素。
-pub fn load_formula(ctx: &Ctx, el: &Element) -> Placed {
+/// 公式：`bh-formula` 排出的毫米折线，转 float 再换像素。字号不合法按 8mm；
+/// 排不出来（语法错、系统没有 Cambria Math）时是空元素，和原实现一样。
+/// 注意：公式是自己排的，不是 jlatexmath，和原实现外观有差异（见 `bh-formula`）。
+pub fn load_formula(ctx: &mut Ctx, el: &Element) -> Placed {
     let size = el.size_mm();
+    let res = crate::formula::outline(ctx, el.latex().unwrap_or(""), size, crate::formula::HandSet::read(el).as_ref());
     let px = |v: f64| ctx.mm2px(v as f32);
     let mut paths = Vec::new();
-    if let Ok(f) = bh_formula::outline_mm(el.latex().unwrap_or(""), size) {
+    if let Ok(f) = res {
         for line in f.paths {
             if line.len() < 2 {
                 continue;
@@ -163,6 +175,7 @@ pub fn load_formula(ctx: &Ctx, el: &Element) -> Placed {
             for pt in &line[1..] {
                 p.line_to(px(pt[0]), px(pt[1]));
             }
+            p.src = Src::new(SrcKind::Formula, paths.len());
             paths.push(p);
         }
     }
@@ -265,7 +278,7 @@ impl Canvas {
         let (ox, oy) = if landscape { (0.0_f32, 0.0_f32) } else { (qw, 0.0_f32) };
         let mut out = Vec::with_capacity(list.len());
         for p in &list {
-            let mut np = Path::new();
+            let mut np = p.like();
             for (t, x0, y0) in p.iter() {
                 let (x, y) = if landscape { (x0, -y0) } else { (-y0, qw - x0) };
                 if t == MOVE {
@@ -312,7 +325,7 @@ impl Canvas {
         };
         let mut out = Vec::with_capacity(list.len());
         for p in &list {
-            let mut np = Path::new();
+            let mut np = p.like();
             for (t, x0, y0) in p.iter() {
                 let (mut x, mut y) = (x0, y0);
                 if ax.revxy {
@@ -397,7 +410,7 @@ fn page_paths_inner(
             ElementKind::Text => placed.push(load_text(&mut ctx, el, d)?),
             ElementKind::Vector => placed.push(load_vector(&ctx, el)),
             ElementKind::Flow => placed.push(load_flow(&mut ctx, el)),
-            ElementKind::Formula => placed.push(load_formula(&ctx, el)),
+            ElementKind::Formula => placed.push(load_formula(&mut ctx, el)),
             ElementKind::Sheet => {
                 let paths = crate::sheet::load_sheet(&mut ctx, el, d)?;
                 placed.push(placed_with(el, paths));
@@ -405,13 +418,26 @@ fn page_paths_inner(
             other => return Err(Error::Unsupported(format!("{other:?}"))),
         }
     }
-    // 合法全序稳定排序（避免 `((a.y - b.y) as i32)` 违反传递性在 Rust 1.81+ driftsort 下触发 Panic）
-    placed.sort_by(|a, b| a.y.total_cmp(&b.y));
-    let mut all = Vec::new();
-    for p in &placed {
-        all.extend(p.world_paths());
+    let worlds = placed.iter().map(|p| (p.y, p.world_paths())).collect();
+    Ok(assemble(worlds, canvas, ebb))
+}
+
+/// 已经排好的元素（y 和整页坐标的路径，按元素先后）拼成整页的机器路径。
+pub fn assemble(mut placed: Vec<(f32, Vec<Path>)>, canvas: &Canvas, ebb: bool) -> Vec<Path> {
+    // 记下元素下标：排序之后仍能查回是哪个元素
+    for (i, p) in placed.iter_mut().enumerate() {
+        for path in &mut p.1 {
+            path.src.el = i as u32;
+        }
     }
-    Ok(if ebb { canvas.to_machine_ebb(all) } else { canvas.to_machine(all) })
+    // 合法全序稳定排序（避免 `((a.y - b.y) as i32)` 违反传递性在 Rust 1.81+ driftsort 下触发 Panic）
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let all = placed.into_iter().flat_map(|p| p.1).collect();
+    if ebb {
+        canvas.to_machine_ebb(all)
+    } else {
+        canvas.to_machine(all)
+    }
 }
 
 #[cfg(test)]

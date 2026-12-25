@@ -1,6 +1,6 @@
 //! .xlsx 读取器：把 OOXML 工作簿读成 [`Workbook`]，语义照 Apache POI 4.0 `XSSFWorkbook`。
 //!
-//! - 工作簿部件按包关系（`_rels/.rels` 的 officeDocument）找，找不到用 `xl/workbook.xml`；
+//! - 工作簿部件按包关系（`_rels/.rels` 的 officeDocument）找，找不到用默认路径；
 //!   工作表、共享字符串、样式、主题按工作簿的关系找；工作表顺序同 `<sheets>`。
 //! - 共享字符串 / 内联字符串照 `XSSFRichTextString.getString()`（富文本各段拼接，注音不算，`_xHHHH_` 解码）。
 //! - 样式、字体颜色、边框颜色照 `StylesTable` / `XSSFCellStyle` / `XSSFFont` / `XSSFColor` / `ThemesTable`。

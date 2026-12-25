@@ -49,7 +49,8 @@ pub fn sort_port_names(names: &mut Vec<String>) {
     names.dedup();
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+/// 按数字大小比：`COM2` 在 `COM10` 前，`第2页` 在 `第10页` 前。
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let ra = runs(a);
     let rb = runs(b);
     for (x, y) in ra.iter().zip(rb.iter()) {
@@ -130,7 +131,23 @@ impl Transport for SerialTransport {
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         match self.port.as_mut() {
             Some(p) => {
-                io::Write::write_all(p, data)?;
+                // 串口超时只有 20ms：机器忙、USB 堵的时候一次可能只写出一半就超时。
+                // `write_all` 超时就返回、不知道写了多少，下一批接着发，固件收到半行 + 下一行粘在一起。
+                // 这里写出多少算多少，超时接着写，最多等 2 秒才算写不出去
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut rest = data;
+                while !rest.is_empty() {
+                    match io::Write::write(p, rest) {
+                        Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "串口写不进去")),
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock)
+                            && std::time::Instant::now() < deadline => {}
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "串口 2 秒写不出去，机器可能没响应了"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 io::Write::flush(p)
             }
             None => Err(io::Error::new(io::ErrorKind::NotConnected, "串口已关闭")),

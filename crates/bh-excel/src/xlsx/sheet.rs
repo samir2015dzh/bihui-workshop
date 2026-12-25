@@ -1,4 +1,4 @@
-//! 工作表（`xl/worksheets/sheetN.xml`）→ [`Sheet`]，照 POI `XSSFSheet` / `XSSFRow` / `XSSFCell` /
+//! 工作表→ [`Sheet`]，照 POI `XSSFSheet` / `XSSFRow` / `XSSFCell` /
 //! `ColumnHelper`。
 
 use super::styles::Styles;
@@ -304,7 +304,10 @@ pub fn parse_sheet(text: &str, name: String, part: &str, sst: &[String], styles:
         }
     }
 
-    let in_array = |r: i64, c: i32| array_ranges.iter().find(|a| (r as i32) >= a.first_row && (r as i32) <= a.last_row && c >= a.first_col && c <= a.last_col);
+    // 行从上往下走，手边只留盖得到这一行的数组区域（按文件里的先后）：几万个数组公式时不用每格从头找
+    let mut waiting: Vec<usize> = (0..array_ranges.len()).collect();
+    waiting.sort_by_key(|&i| std::cmp::Reverse(array_ranges[i].first_row));
+    let mut near: Vec<usize> = Vec::new();
 
     let mut out_rows: BTreeMap<u32, Row> = BTreeMap::new();
     let mut max_col: i32 = -1;
@@ -313,10 +316,16 @@ pub fn parse_sheet(text: &str, name: String, part: &str, sst: &[String], styles:
             continue; // r="0" → 行号 -1，或超出 Excel 最大行号上限
         }
         let Ok(rnum) = u32::try_from(r) else { continue };
+        near.retain(|&i| array_ranges[i].last_row as i64 >= r);
+        while let Some(i) = waiting.pop_if(|i| array_ranges[*i].first_row as i64 <= r) {
+            if array_ranges[i].last_row as i64 >= r {
+                near.insert(near.partition_point(|&n| n < i), i);
+            }
+        }
         let mut out_cells = BTreeMap::new();
         for (&c, raw) in cells {
             max_col = max_col.max(c);
-            let array = in_array(r, c);
+            let array = near.iter().map(|&i| &array_ranges[i]).find(|a| (a.first_col..=a.last_col).contains(&c));
             let is_formula = raw.f.as_ref().is_some_and(|f| f.t != FormulaT::DataTable) || array.is_some();
             let (value, num_text) = if is_formula {
                 let (cached, num_text) = raw.cached_value();
