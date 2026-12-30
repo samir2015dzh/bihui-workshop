@@ -25,6 +25,13 @@ const LINE: f32 = 26.0;
 const FIRST: f32 = 76.0;
 const COL: f32 = 88.0;
 
+/// 单行输入框里代表换行的记号：改完写回去还是换行，不会把多行并成一行。
+const BREAK: char = '↵';
+
+fn one_line(t: &str) -> String {
+    t.replace("\r\n", "\n").replace(['\r', '\n'], &BREAK.to_string())
+}
+
 type Cells = Vec<Vec<Option<String>>>;
 
 #[derive(Default)]
@@ -147,8 +154,7 @@ impl Sheet {
             let cell = size_cell(format!("h{r}"), v, slint::format!("{}", r + 1));
             out.push(GCell { style: 2, y, w: FIRST, h: LINE, ..cell });
             for c in vis_c.clone() {
-                // 单行输入框不显示换行，同网页版
-                let t = d.rows[r].get(c).cloned().flatten().unwrap_or_default().replace(['\r', '\n'], "");
+                let t = one_line(d.rows[r].get(c).and_then(Option::as_deref).unwrap_or_default());
                 out.push(GCell {
                     id: slint::format!("d.g{r}_{c}"),
                     text: t.into(),
@@ -309,9 +315,10 @@ impl Sheet {
         self.v.set("x", r1("xMm"));
         self.v.set("y", r1("yMm"));
         let head: Vec<String> = rows.first().map(|l| l.iter().flatten().cloned().collect()).unwrap_or_default();
+        let read = rows.iter().flatten().flatten().any(|t| !t.trim().is_empty());
         self.set_data(Data { rows, cw: r.nums("colWidthsPx"), rh: r.nums("rowHeightsPx"), merges: r.list("merges") });
         self.scanned.set(true);
-        if !head.is_empty() {
+        if read {
             self.edited.set(true);
         }
         let mut msg = if !next {
@@ -401,7 +408,7 @@ impl Sheet {
             self.edited.set(true);
             if let Some(l) = self.d.borrow_mut().rows.get_mut(r) {
                 l.resize(l.len().max(c + 1), None);
-                l[c] = (!v.is_empty()).then(|| v.to_string());
+                l[c] = (!v.is_empty()).then(|| v.replace(BREAK, "\n"));
             }
             self.paint(None);
             return true;
@@ -782,9 +789,15 @@ struct OneCell {
     title: String,
     v: Vals,
     fonts: RefCell<(Vec<String>, Vec<i64>)>,
+    /// 刚打开时的样子。
+    start: String,
 }
 
 impl OneCell {
+    fn mark(v: &Vals, fonts: &(Vec<String>, Vec<i64>)) -> String {
+        format!("{}{fonts:?}", v.mark())
+    }
+
     async fn save(self: Rc<Self>) {
         let Some(_g) = dlg::submitting(&*self) else { return };
         let v = &self.v;
@@ -804,6 +817,9 @@ impl OneCell {
 }
 
 impl Dialog for OneCell {
+    fn dirty(&self) -> bool {
+        Self::mark(&self.v, &self.fonts.borrow()) != self.start
+    }
     fn view(&self) -> View {
         let v = &self.v;
         let nf = |id: &str, label: &str, step: f64| nums(id, label, v.s(id)).step(step).live();
@@ -861,7 +877,7 @@ impl Dialog for OneCell {
                     app().touch();
                 });
             }
-            "cancel" => dlg::close(&self),
+            "cancel" => dlg::close_top(),
             "ok" => spawn(self.save()),
             "enter" => {}
             _ => self.v.set(id, v),
@@ -890,13 +906,15 @@ pub fn open_cell(s: Sel, row: usize, col: usize) {
     let t = if pln > 0 && pidx > 0 { format!("当前页第 {n} 行 / 总第 {} 行", pidx * pln + n) } else { format!("第 {n} 行") };
     let mut v = fmt_vals(&pi, &base);
     v.merge(json!({"text": text, "col": false, "row": false}));
+    let (v, fonts) = (Vals::new(v), (f, c));
     dlg::open(Rc::new(OneCell {
+        start: OneCell::mark(&v, &fonts),
         id: s.id,
         row,
         col,
         title: format!("编辑当前单元格 ({t}，第 {} 列)", col + 1),
-        v: Vals::new(v),
-        fonts: RefCell::new((f, c)),
+        v,
+        fonts: RefCell::new(fonts),
     }));
 }
 
@@ -933,6 +951,12 @@ pub async fn batch(id: usize, red: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_breaks_survive_the_one_line_box() {
+        assert_eq!(one_line("甲\r\n乙\n丙\r丁"), "甲↵乙↵丙↵丁");
+        assert_eq!(one_line("甲\n乙").replace(BREAK, "\n"), "甲\n乙");
+    }
 
     #[test]
     fn prune_drops_merges_outside_or_single() {

@@ -68,9 +68,7 @@ struct Grab {
 const MAX_SIDE: u32 = 4000;
 
 fn to_image(f: &Frame) -> slint::Image {
-    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-        &f.rgba, f.w, f.h,
-    ))
+    crate::dlg::rgba(&f.rgba, f.w, f.h)
 }
 
 impl Grab {
@@ -253,11 +251,7 @@ impl Grab {
         image::imageops::overlay(&mut img, &part, x0 as i64 - ox, y0 as i64 - oy);
         let big = image::imageops::resize(&img, 150, 150, image::imageops::FilterType::Nearest);
         *self.loupe.borrow_mut() = Some((
-            slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-                big.as_raw(),
-                150,
-                150,
-            )),
+            crate::dlg::rgba(big.as_raw(), 150, 150),
             q,
         ));
     }
@@ -713,7 +707,6 @@ impl Dialog for Grab {
 
 /// 打开取图窗口，取好后调 `done`。`next` 是最后那个按钮的字。
 pub fn open(title: &str, next: &str, done: impl Fn(Grabbed) + 'static) {
-    board::clear();
     let d = Rc::new(Grab {
         title: title.into(),
         next: next.into(),
@@ -739,6 +732,8 @@ pub fn open(title: &str, next: &str, done: impl Fn(Grabbed) + 'static) {
         loupe: RefCell::new(None),
     });
     dlg::open(d);
+    // 开窗时先记下底下那个窗口的画板，再清；反过来记到的是清过的，回去以后滚轮就不灵了
+    board::clear();
 }
 
 /// 取图后转线稿。

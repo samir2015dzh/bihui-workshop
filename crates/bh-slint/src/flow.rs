@@ -153,7 +153,8 @@ impl State {
     fn push(&mut self, d: Diagram) {
         self.past.push((d, self.check.clone()));
         if self.past.len() > UNDO_MAX {
-            self.past.remove(0);
+            // 最早那份留着：一路撤到底回到刚打开时的样子，「改过没有」也才判得对
+            self.past.remove(1);
         }
         self.future.clear();
         self.edit_key.clear();
@@ -830,9 +831,6 @@ impl Flow {
                 }
             }
             me.m().busy = false;
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }

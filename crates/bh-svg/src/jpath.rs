@@ -360,6 +360,22 @@ impl Path {
         a.transform_f32(&mut self.xy);
     }
 
+    /// 每个点过一遍 `f`，原地改；连续几个「移到」只留最后一个（和 [`Builder::move_to`] 一样）。
+    pub fn remap(&mut self, f: impl Fn(f32, f32) -> (f32, f32)) {
+        let mut n = 0;
+        for i in 0..self.kinds.len().min(self.xy.len() / 2) {
+            let k = self.kinds[i];
+            if k == MOVE && n > 0 && self.kinds[n - 1] == MOVE {
+                n -= 1;
+            }
+            self.kinds[n] = k;
+            (self.xy[2 * n], self.xy[2 * n + 1]) = f(self.xy[2 * i], self.xy[2 * i + 1]);
+            n += 1;
+        }
+        self.kinds.truncate(n);
+        self.xy.truncate(2 * n);
+    }
+
     /// `d(sx, sy)`：缩放。
     pub fn scale(&mut self, sx: f32, sy: f32) {
         let mut a = Affine::identity();

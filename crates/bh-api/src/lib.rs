@@ -730,7 +730,7 @@ impl Doc {
                     .map(|v| v.max(0) as usize)
                     .unwrap_or_else(|| data.iter().map(Vec::len).max().unwrap_or(0));
                 if nrow > 512 || ncol > 256 || nrow.saturating_mul(ncol) > 20_000 {
-                    return Err("sheet dimensions too large".into());
+                    return Err("表格太大：最多 512 行、256 列、2 万格。行数多的在「每页行数」里填个数，分页放".into());
                 }
                 let widths_in: Vec<f32> = el
                     .extra

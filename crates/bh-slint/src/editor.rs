@@ -211,19 +211,14 @@ impl Editor {
         let enc = self.v.s("enc");
         let r = call(move |_| bh_desk::import_document_text(path, (!enc.is_empty()).then_some(enc))).await;
         let Some(t) = ok(r) else { return };
+        let a = app();
+        if t.trim().is_empty() {
+            return a.toast("文档中没有可提取的正文文字");
+        }
         if !self.swap_ok().await {
             return;
         }
-        let a = app();
-        let n = t.chars().count();
-        if matches!(self.kind, Kind::Box(_)) {
-            if t.trim().is_empty() {
-                return a.toast("文档中没有可提取的正文文字");
-            }
-            a.toast(&format!("已导入 {n} 个字符"));
-        } else {
-            a.toast(&format!("已提取 {n} 个字符"));
-        }
+        a.toast(&format!("已导入 {} 个字符", t.chars().count()));
         self.put_text(t);
         a.touch();
     }

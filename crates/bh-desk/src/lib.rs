@@ -19,6 +19,7 @@ pub mod table;
 pub mod textsave;
 pub mod tempo;
 pub mod grab;
+mod gread;
 pub mod lineart;
 pub mod ocr;
 pub mod mine;
@@ -41,7 +42,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use bh_config::model::{
-    GrblType, GridTemplate, LineAlign, MachineData, MachineType, MarlinType, PageInfo, Position,
+    GrblType, GridTemplate, LineAlign, MachineData, MachineType, PageInfo, Position,
     WordContentFormat,
 };
 use bh_config::template::{Element, ElementKind, Template};
@@ -66,12 +67,14 @@ pub use bh_formula::library as formula_library;
 pub use bh_layout::formula::HandSet;
 /// 按拍摄方向（EXIF）转正的图片解码，界面显示底图也用它，和识别结果方向一致。
 pub use bh_image::decode_upright;
-use bh_layout::page::{load_flow, load_formula, load_text, load_text_checked, load_vector, Canvas};
-use bh_layout::sheet::{batch_export_sheets, import_sizes, load_sheet};
+use bh_layout::page::{load_text, Canvas};
+use bh_layout::sheet::{batch_export_sheets, import_sizes};
 use bh_layout::textbox::TextBox;
 use bh_layout::word::{ParagraphIndent, WordDoc, WordLineAlign};
-use bh_layout::{FontLib, Rngs};
-use bh_serial::{EbbSettings, GrblPenType, GrblSettings, MarlinPenType, MarlinSettings};
+use gread::parse_external_gcode_with_profile;
+#[cfg(test)]
+use gread::{arc_center, parse_external_gcode_str};
+use bh_layout::{par_map, par_parts, FontLib, Rngs};
 use bh_svg::{to_generator_paths, Axes as SvgAxes, FontLibrary, Options as SvgOpts, Origin as SvgOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -164,11 +167,21 @@ pub fn axes_to_svg(ax: &bh_config::model::AxesData) -> SvgAxes {
 
 /// 将 `bh_gcode::Path` 转为前端 Canvas 易画的折线列表 `Vec<Vec<[f32; 2]>>`。
 pub fn paths_to_polylines(paths: &[GcodePath]) -> Vec<Vec<[f32; 2]>> {
+    polylines(paths, |q| q)
+}
+
+/// 像素坐标的路径 → 毫米折线。
+pub fn mm_polys(paths: &[GcodePath], dpi: i32) -> Vec<Vec<[f32; 2]>> {
+    polylines(paths, |[x, y]| [px2mm(x, dpi), px2mm(y, dpi)])
+}
+
+/// 每一笔一条折线，点都过一遍 `f`（换单位、平移）。
+pub fn polylines(paths: &[GcodePath], f: impl Fn([f32; 2]) -> [f32; 2]) -> Vec<Vec<[f32; 2]>> {
     let mut out = Vec::new();
     let mut cur: Vec<[f32; 2]> = Vec::new();
     for p in paths {
         for (i, &ty) in p.types.iter().enumerate() {
-            let pt = [p.coords[2 * i], p.coords[2 * i + 1]];
+            let pt = f([p.coords[2 * i], p.coords[2 * i + 1]]);
             if ty == MOVE {
                 if cur.len() >= 2 {
                     out.push(std::mem::take(&mut cur));
@@ -200,6 +213,12 @@ pub struct PathStats {
     pub est_seconds: i64,
 }
 
+/// 两点距离；不用 `hypot`：它为防溢出慢好几倍，这里都是几百毫米以内的数，一次要算几十万个点。
+fn dist(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// 路径条数、长度、外框和粗略用时。
 pub fn compute_stats(paths: &[GcodePath], feed_rate: i32, jog_speed: i32) -> PathStats {
     if paths.is_empty() {
         return PathStats {
@@ -227,7 +246,7 @@ pub fn compute_stats(paths: &[GcodePath], feed_rate: i32, jog_speed: i32) -> Pat
                 b[3] = b[3].max(cur[1]);
             }
             if let Some(prev) = last {
-                let d = ((cur[0] - prev[0]) as f64).hypot((cur[1] - prev[1]) as f64);
+                let d = dist(f64::from(cur[0] - prev[0]), f64::from(cur[1] - prev[1]));
                 if ty == LINE {
                     draw_len += d;
                 } else {
@@ -269,47 +288,12 @@ pub fn build_gcode_params(profile: &MachineProfileConfig) -> (GenSettings, Gcode
         end_gcode: profile.advanced.end_gcode.clone().unwrap_or_default(),
         tip: tip::of(profile),
     };
-    let map_marlin = |m: &bh_config::model::MarlinSettings| MarlinSettings {
-        pen_type: match m.kind.unwrap_or(MarlinType::Servo) {
-            MarlinType::Servo => MarlinPenType::Servo,
-            MarlinType::Stepper => MarlinPenType::Stepper,
-            MarlinType::EStepper => MarlinPenType::EStepper,
-            MarlinType::Fan => MarlinPenType::Fan,
-        },
-        pen_up_pos: m.pen_up_pos,
-        pen_down_pos: m.pen_down_pos,
-        pen_up_mm: m.pen_up_mm,
-        pen_down_mm: m.pen_down_mm,
-        z_speed: m.z_speed,
-        fan_speed: m.fan_speed,
-        ..MarlinSettings::default()
-    };
-    let dialect = match profile.machine.kind.unwrap_or(MachineType::Grbl) {
-        MachineType::Grbl => GcodeDialect::Grbl(GrblSettings {
-            pen_type: match profile.grbl.kind.unwrap_or(GrblType::Servo) {
-                GrblType::Servo => GrblPenType::Servo,
-                GrblType::Stepper => GrblPenType::Stepper,
-                GrblType::Laser => GrblPenType::Laser,
-                GrblType::ServoBachin => GrblPenType::ServoBachin,
-            },
-            eco_servo: profile.grbl.eco_servo,
-            z_on: profile.grbl.z_on,
-            z_off: profile.grbl.z_off,
-            laser_s: profile.grbl.laser_s,
-            z_speed: profile.grbl.z_speed,
-            pen_up_pos: profile.grbl.pen_up_pos,
-            pen_down_pos: profile.grbl.pen_down_pos,
-            kv: Default::default(),
-        }),
-        MachineType::Marlin => GcodeDialect::Marlin(map_marlin(&profile.marlin)),
-        MachineType::KAt => GcodeDialect::Kat(map_marlin(&profile.kat)),
-        MachineType::Ebb => GcodeDialect::Ebb(EbbSettings {
-            mm_to_steps: profile.ebb.mm_to_steps,
-            pen_up_speed: profile.ebb.pen_up_speed,
-            pen_down_speed: profile.ebb.pen_down_speed,
-            pen_up_pos: profile.ebb.pen_up_pos,
-            pen_down_pos: profile.ebb.pen_down_pos,
-        }),
+    // 抬落笔参数和串口那边是同一份
+    let dialect = match serial_mgr::build_serial_parts(profile).2 {
+        bh_serial::FirmwareSettings::Grbl(g) => GcodeDialect::Grbl(g),
+        bh_serial::FirmwareSettings::Marlin(m) if is_kat => GcodeDialect::Kat(m),
+        bh_serial::FirmwareSettings::Marlin(m) => GcodeDialect::Marlin(m),
+        bh_serial::FirmwareSettings::Ebb(e) => GcodeDialect::Ebb(e),
     };
     (gs, dialect)
 }
@@ -324,7 +308,7 @@ pub struct MediaSlot {
     pub internal_scale: f32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiOpenSyncEvent {
     pub tab_index: usize,
@@ -414,6 +398,66 @@ pub struct AppInner {
 pub const DEFAULT_SEED: i64 = 20261130;
 
 impl AppInner {
+    /// 什么都还没打开时的样子。
+    fn blank(default_cfg: DefaultConfig, profile: MachineProfileConfig) -> AppInner {
+        AppInner {
+            app_dir: None,
+            default_cfg,
+            config_dir: None,
+            autosave: None,
+            text_autosave: None,
+            machines: Vec::new(),
+            profile,
+            gfont_list: Vec::new(),
+            ttf_fonts: TtfFonts::none(),
+            api_bound: false,
+            startup_tool: None,
+            startup_machine_pick: false,
+            media: None,
+            last_pages_machine: vec![Vec::new()],
+            last_pages_preview_mm: vec![Vec::new()],
+            last_guide_polylines_mm: Vec::new(),
+            last_page_size_mm: (210.0, 297.0),
+            last_transform_size_mm: (210.0, 297.0),
+            last_canvas_landscape: false,
+            last_canvas_angle_deg: 0.0,
+            last_origin_offset_mm: (0.0, 0.0),
+            last_ext_shift: (0.0, 0.0),
+            last_active_frontend_mode: 2,
+            last_excel_revision: 0,
+            last_sort_paths: false,
+            last_path_error: None,
+            last_dot_points: None,
+            external_gcode: None,
+            font_catalog_cache: None,
+            word_doc: None,
+            word_hist: Default::default(),
+            word_key: None,
+            last_note_req: None,
+            last_grid_req: None,
+            pending_api_open: None,
+            output_angles: HashMap::new(),
+            glyph_seeds: HashMap::new(),
+            picks: None,
+            rewrite_more: Vec::new(),
+        }
+    }
+
+    /// 记下这一页签排好的结果：预览、出刀路、导出都从这里拿。
+    /// `size` 是纸面大小，`placed` 是坐标变换用的大小（图像、矢量图比纸小时两者不同）。
+    fn set_pages(&mut self, mode: usize, machine: Vec<Vec<GcodePath>>, preview: Vec<Vec<Vec<[f32; 2]>>>, size: (f32, f32), placed: (f32, f32)) {
+        self.last_pages_machine = if machine.is_empty() { vec![Vec::new()] } else { machine };
+        self.last_pages_preview_mm = preview;
+        self.last_guide_polylines_mm.clear();
+        self.last_page_size_mm = size;
+        self.last_transform_size_mm = placed;
+        self.last_ext_shift = (0.0, 0.0);
+        self.last_active_frontend_mode = mode;
+        self.last_sort_paths = false;
+        self.last_dot_points = None;
+        self.external_gcode = None;
+    }
+
     /// 某个页签当前的随机种子；`reroll` 为真时先换一个新的并记住，之后翻页、改参数都沿用它。
     pub fn glyph_seed(&mut self, mode: usize, reroll: bool) -> i64 {
         let old = self.glyph_seeds.get(&mode).copied().unwrap_or(DEFAULT_SEED);
@@ -1095,41 +1139,13 @@ pub fn render_excel_snapshot_with_focus(state: &SharedState, focus_id: Option<us
         let mut preview_rng = Rngs::with_seed(seed);
         let mut worlds: Vec<(f32, Vec<GcodePath>)> = Vec::with_capacity(items.len());
         let mut failed: Option<bh_layout::Error> = None;
-        for (id, el) in items.iter().enumerate() {
-            let mut ctx = Ctx {
-                fonts: &mut eng.fonts,
-                rng: &mut preview_rng,
-                fs: &eng.fs,
-                dpi,
-            };
-            let mut truncated = false;
-            let placed = match el.kind() {
-                ElementKind::Text => load_text_checked(&mut ctx, el, &d).map(|(p, t)| {
-                    truncated = t;
-                    p
-                }),
-                ElementKind::Vector => Ok(load_vector(&ctx, el)),
-                ElementKind::Flow => Ok(load_flow(&mut ctx, el)),
-                ElementKind::Formula => Ok(load_formula(&mut ctx, el)),
-                ElementKind::Sheet => load_sheet(&mut ctx, el, &d).map_err(bh_layout::Error::from).map(|paths| bh_layout::page::Placed {
-                    x: el.x as f32,
-                    y: el.y as f32,
-                    rotation: el.rotation.unwrap_or(0.0) as f32,
-                    paths,
-                }),
-                other => Err(bh_layout::Error::Unsupported(format!("{other:?}"))),
-            };
-            let (y, world_px) = match placed {
-                Ok(p) => (p.y, p.world_paths()),
-                Err(e) => {
-                    failed.get_or_insert(e);
-                    (0.0, Vec::new())
-                }
-            };
-            let polylines_mm: Vec<Vec<[f32; 2]>> = paths_to_polylines(&world_px)
-                .into_iter()
-                .map(|seg| seg.into_iter().map(|[px, py]| [px2mm(px, dpi), px2mm(py, dpi)]).collect())
-                .collect();
+        let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut preview_rng, fs: &eng.fs, dpi };
+        bh_layout::page::load_page(&mut ctx, &items, &d, |el, laid| {
+            let (world_px, truncated) = laid.unwrap_or_else(|e| {
+                failed.get_or_insert(e);
+                Default::default()
+            });
+            let polylines_mm = par_parts(&world_px, |p| mm_polys(p, dpi));
 
             let (w_px, h_px) = match (el.width(), el.height()) {
                 (Some(w), Some(h)) => (w as f32, h as f32),
@@ -1145,9 +1161,9 @@ pub fn render_excel_snapshot_with_focus(state: &SharedState, focus_id: Option<us
                 }
                 _ => (40.0, 20.0),
             };
-            let locked = el.extra.get("locked").and_then(Value::as_bool).unwrap_or(false);
+            let locked = multi::locked(el);
             views.push(ExcelElementView {
-                id,
+                id: views.len(),
                 kind: el.kind_name.clone().unwrap_or_default(),
                 name: el.name.clone().unwrap_or_default(),
                 x_mm: px2mm(el.x as f32, dpi),
@@ -1160,8 +1176,9 @@ pub fn render_excel_snapshot_with_focus(state: &SharedState, focus_id: Option<us
                 raw: el.clone(),
                 truncated,
             });
-            worlds.push((y, world_px));
-        }
+            // 排不出来的反正整页不出刀路
+            worlds.push((el.y as f32, world_px));
+        });
         // 预览排好的直接拿来出刀路，不用再排一遍
         match failed {
             None => {
@@ -1174,20 +1191,11 @@ pub fn render_excel_snapshot_with_focus(state: &SharedState, focus_id: Option<us
 
     let stats = tempo::stats(&machine_paths, &profile);
     let page_preview_mm: Vec<Vec<[f32; 2]>> = views.iter().flat_map(|v| v.polylines_mm.iter().cloned()).collect();
-    inner.last_pages_machine = vec![machine_paths];
-    inner.last_pages_preview_mm = vec![page_preview_mm];
-    inner.last_guide_polylines_mm.clear();
-    inner.last_page_size_mm = (page_w_mm, page_h_mm);
-    inner.last_transform_size_mm = (page_w_mm, page_h_mm);
+    inner.set_pages(2, vec![machine_paths], vec![page_preview_mm], (page_w_mm, page_h_mm), (page_w_mm, page_h_mm));
     inner.last_canvas_landscape = landscape;
     inner.last_canvas_angle_deg = angle_deg;
     inner.last_origin_offset_mm = (origin_offset_mm[0], origin_offset_mm[1]);
-    inner.last_ext_shift = (0.0, 0.0);
-    inner.last_active_frontend_mode = 2;
     inner.last_excel_revision = revision;
-    inner.last_sort_paths = false;
-    inner.last_dot_points = None;
-    inner.external_gcode = None;
 
     Ok(ExcelCanvasSnapshot {
         missing_fonts: Vec::new(),
@@ -1385,7 +1393,14 @@ pub fn load_template_from_str_with(state: &SharedState, text: &str, merge: bool)
     if merge {
         let doc = state.doc.lock().map_err(|_| "文档锁异常")?;
         let current = serde_json::to_value(&doc.template.items).map_err(|e| e.to_string())?;
+        let base = multi::next_group(&doc.template.items) - 1;
         let prepend = |arr: &mut Vec<Value>| {
+            // 分组号都从 1 排起：错开，不然两边的组混成一组
+            for el in arr.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(g) = el.get(multi::GROUP).and_then(Value::as_i64) {
+                    el.insert(multi::GROUP.into(), json!(g.saturating_add(base)));
+                }
+            }
             if let Value::Array(cur) = &current {
                 let mut all = cur.clone();
                 all.append(arr);
@@ -1889,10 +1904,7 @@ pub fn preview_font_text(
     let mut ctx2 = Ctx { fonts: &mut eng.fonts, rng: &mut rng2, fs: &eng.fs, dpi };
     let placed = load_text(&mut ctx2, &el, &d).map_err(|e| e.to_string())?;
     let world_px = placed.world_paths();
-    let polys: Vec<Vec<[f32; 2]>> = paths_to_polylines(&world_px)
-        .into_iter()
-        .map(|seg| seg.into_iter().map(|[px, py]| [px2mm(px, dpi), px2mm(py, dpi)]).collect())
-        .collect();
+    let polys: Vec<Vec<[f32; 2]>> = mm_polys(&world_px, dpi);
     let w_mm = px2mm(el.width().unwrap_or(240.0) as f32, dpi).max(12.0);
     let h_mm = px2mm(el.height().unwrap_or(48.0) as f32, dpi).max(10.0);
     Ok(FontTextPreviewResp { width_mm: w_mm, height_mm: h_mm, polylines_mm: polys })
@@ -1925,6 +1937,30 @@ pub struct UpsertTextReq {
     pub charset: Option<String>,
 }
 
+fn check_unlocked(doc: &bh_api::Doc, id: Option<usize>) -> Result<(), String> {
+    match id.and_then(|i| doc.template.items.get(i)) {
+        Some(el) if multi::locked(el) => Err("该元素已锁定，请先右键解锁后再编辑".into()),
+        _ => Ok(()),
+    }
+}
+
+/// 改好的元素放回画布（`id` 没有或已经不在了就加在最后），重画并选中它。
+fn put_and_render(state: &SharedState, mut doc: std::sync::MutexGuard<'_, bh_api::Doc>, id: Option<usize>, el: Element) -> Result<ExcelCanvasSnapshot, String> {
+    doc.push_undo();
+    let at = match id {
+        Some(i) if i < doc.template.items.len() => {
+            doc.put_item(i, el);
+            i
+        }
+        _ => {
+            doc.template.items.push(el);
+            doc.template.items.len() - 1
+        }
+    };
+    drop(doc);
+    render_excel_snapshot_with_focus(state, Some(at))
+}
+
 pub fn excel_upsert_text(state: &SharedState, req: UpsertTextReq) -> Result<ExcelCanvasSnapshot, String> {
     if req.text.trim().is_empty() {
         return Err("文字内容不能为空".into());
@@ -1937,28 +1973,9 @@ pub fn excel_upsert_text(state: &SharedState, req: UpsertTextReq) -> Result<Exce
     {
         let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
         let existing_el = req.id.and_then(|idx| doc.template.items.get(idx).cloned());
-        if existing_el
-            .as_ref()
-            .and_then(|b| b.extra.get("locked"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return Err("该元素已锁定，请先右键解锁后再编辑".into());
-        }
+        check_unlocked(&doc, req.id)?;
         let norm = text_element(&mut doc, existing_el.as_ref(), req.clone(), profile_charset)?;
-        doc.push_undo();
-        let focus_idx = match req.id {
-            Some(idx) if idx < doc.template.items.len() => {
-                doc.put_item(idx, norm);
-                idx
-            }
-            _ => {
-                doc.template.items.push(norm);
-                doc.template.items.len() - 1
-            }
-        };
-        drop(doc);
-        render_excel_snapshot_with_focus(state, Some(focus_idx))
+        put_and_render(state, doc, req.id, norm)
     }
 }
 
@@ -2022,7 +2039,7 @@ pub fn text_element(doc: &mut bh_api::Doc, existing_el: Option<&Element>, req: U
             tb.to_element(&req.name, mm2px(req.x_mm, dpi), mm2px(req.y_mm, dpi), req.rotation_deg.to_radians())
         };
         el.extra.insert("maxWidthMm".into(), json!(req.width_mm.max(5.0)));
-        if existing_el.and_then(|b| b.extra.get("locked")).and_then(Value::as_bool) == Some(true) {
+        if existing_el.is_some_and(multi::locked) {
             el.extra.insert("locked".into(), json!(true));
         }
         doc.normalize_element(el)
@@ -2068,14 +2085,7 @@ pub fn excel_upsert_formula(
     let f = bh_formula::outline_mm(&latex, size_mm)?;
     {
         let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
-        let was_locked = id
-            .and_then(|idx| doc.template.items.get(idx))
-            .and_then(|b| b.extra.get("locked"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if was_locked {
-            return Err("该元素已锁定，请先右键解锁后再编辑".into());
-        }
+        check_unlocked(&doc, id)?;
         let dpi = doc.engine.as_ref().map_or(96, |e| e.canvas.dpi);
         let mut extra = Map::new();
         extra.insert("latex".into(), json!(latex));
@@ -2097,19 +2107,7 @@ pub fn excel_upsert_formula(
             extra,
         };
         let norm = doc.normalize_element(el)?;
-        doc.push_undo();
-        let focus_idx = match id {
-            Some(idx) if idx < doc.template.items.len() => {
-                doc.put_item(idx, norm);
-                idx
-            }
-            _ => {
-                doc.template.items.push(norm);
-                doc.template.items.len() - 1
-            }
-        };
-        drop(doc);
-        render_excel_snapshot_with_focus(state, Some(focus_idx))
+        put_and_render(state, doc, id, norm)
     }
 }
 
@@ -2129,14 +2127,7 @@ pub fn excel_upsert_vector(
 ) -> Result<ExcelCanvasSnapshot, String> {
     {
         let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
-        let was_locked = id
-            .and_then(|idx| doc.template.items.get(idx))
-            .and_then(|b| b.extra.get("locked"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if was_locked {
-            return Err("该元素已锁定，请先右键解锁后再编辑".into());
-        }
+        check_unlocked(&doc, id)?;
         let dpi = doc.engine.as_ref().map_or(96, |e| e.canvas.dpi);
         let mut extra = Map::new();
         extra.insert("shape".into(), json!(shape));
@@ -2158,19 +2149,7 @@ pub fn excel_upsert_vector(
             extra,
         };
         let norm = doc.normalize_element(el)?;
-        doc.push_undo();
-        let focus_idx = match id {
-            Some(idx) if idx < doc.template.items.len() => {
-                doc.put_item(idx, norm);
-                idx
-            }
-            _ => {
-                doc.template.items.push(norm);
-                doc.template.items.len() - 1
-            }
-        };
-        drop(doc);
-        render_excel_snapshot_with_focus(state, Some(focus_idx))
+        put_and_render(state, doc, id, norm)
     }
 }
 
@@ -2280,14 +2259,7 @@ pub fn excel_upsert_flow(
     let [bw, bh] = diag.tight_bounds();
     {
         let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
-        let was_locked = id
-            .and_then(|idx| doc.template.items.get(idx))
-            .and_then(|b| b.extra.get("locked"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if was_locked {
-            return Err("该元素已锁定，请先右键解锁后再编辑".into());
-        }
+        check_unlocked(&doc, id)?;
         let dpi = doc.engine.as_ref().map_or(96, |e| e.canvas.dpi);
         // 上限和拖角缩放的一样，不然放得很大的图一编辑就缩回去
         let sc = scale.clamp(0.1, 15.0);
@@ -2309,19 +2281,7 @@ pub fn excel_upsert_flow(
             extra,
         };
         let norm = doc.normalize_element(el)?;
-        doc.push_undo();
-        let focus_idx = match id {
-            Some(idx) if idx < doc.template.items.len() => {
-                doc.put_item(idx, norm);
-                idx
-            }
-            _ => {
-                doc.template.items.push(norm);
-                doc.template.items.len() - 1
-            }
-        };
-        drop(doc);
-        render_excel_snapshot_with_focus(state, Some(focus_idx))
+        put_and_render(state, doc, id, norm)
     }
 }
 
@@ -2416,50 +2376,6 @@ pub struct UpsertSheetReq {
     pub auto_gp: bool,
     #[serde(default)]
     pub gp_num: usize,
-}
-
-/// 「更新表格」时的每格格式 `infos[列][行]`。
-///
-/// - 和旧的整表格式相同的格子（比较时忽略 `name`、`pageWidth`、`pageHeight`，这三项由整表与格子尺寸决定）
-///   跟着新的整表格式 `new_base` 走；
-/// - 单独设置过格式的格子按 `[列][行]` 位置原样保留；超出旧表范围的新格子用 `new_base`。
-///
-/// 和 标准差异：标准「更新」连没单独设置过的格子也保持旧格式，改了字号要点「格式化更新」才生效；
-/// 这里只保留真正单独设置过的格子，整表参数照常生效。旧表没有 `infos`、或没有任何单独设置的格子时返回
-/// `None`（由 `normalize_element` 按整表格式补齐）。
-#[cfg(test)]
-pub fn merged_cell_infos(existing: &Element, new_base: &PageInfo, d: &DefaultConfig, cols: usize, rows: usize) -> Option<Value> {
-    let old_infos = existing.extra.get("infos")?.as_array()?;
-    let old_base = existing.page_info(d).and_then(Result::ok)?;
-    let strip = |p: &PageInfo| {
-        let mut q = p.clone();
-        q.name = None;
-        q.page_width = 0.0;
-        q.page_height = 0.0;
-        q
-    };
-    let old_key = strip(&old_base);
-    let new_json = serde_json::to_value(new_base).ok()?;
-    let mut customized = false;
-    let grid: Vec<Value> = (0..cols)
-        .map(|c| {
-            Value::Array(
-                (0..rows)
-                    .map(|r| {
-                        let cell = old_infos.get(c).and_then(|col| col.get(r));
-                        match cell.and_then(|v| bh_config::from_value_with(v.clone(), PageInfo::defaults(d)).ok()) {
-                            Some(p) if strip(&p) != old_key => {
-                                customized = true;
-                                serde_json::to_value(&p).unwrap_or_else(|_| new_json.clone())
-                            }
-                            _ => new_json.clone(),
-                        }
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    customized.then_some(Value::Array(grid))
 }
 
 /// 分页与整表通用的每格定制格式合并：同时维护全表 `allInfos[cols][total_rows]` 与当前页 `infos[cols][page_rows]`，
@@ -2596,14 +2512,7 @@ pub fn excel_upsert_sheet(state: &SharedState, req: UpsertSheetReq) -> Result<Ex
     {
         let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
         let existing_el = req.id.and_then(|idx| doc.template.items.get(idx).cloned());
-        if existing_el
-            .as_ref()
-            .and_then(|b| b.extra.get("locked"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return Err("该元素已锁定，请先右键解锁后再编辑".into());
-        }
+        check_unlocked(&doc, req.id)?;
         let dpi = doc.engine.as_ref().map_or(96, |e| e.canvas.dpi);
         let d = doc.engine.as_ref().map(|e| e.d.clone()).unwrap_or_default();
         let mut pi = existing_el
@@ -2701,7 +2610,7 @@ pub fn excel_upsert_sheet(state: &SharedState, req: UpsertSheetReq) -> Result<Ex
         if let Some(ro) = req.red_only {
             extra.insert("redOnly".into(), json!(ro));
         }
-        if existing_el.as_ref().and_then(|b| b.extra.get("locked")).and_then(Value::as_bool) == Some(true) {
+        if existing_el.as_ref().is_some_and(multi::locked) {
             extra.insert("locked".into(), json!(true));
         }
 
@@ -2715,19 +2624,7 @@ pub fn excel_upsert_sheet(state: &SharedState, req: UpsertSheetReq) -> Result<Ex
             extra,
         };
         let norm = doc.normalize_element(el)?;
-        doc.push_undo();
-        let focus_idx = match req.id {
-            Some(idx) if idx < doc.template.items.len() => {
-                doc.put_item(idx, norm);
-                idx
-            }
-            _ => {
-                doc.template.items.push(norm);
-                doc.template.items.len() - 1
-            }
-        };
-        drop(doc);
-        render_excel_snapshot_with_focus(state, Some(focus_idx))
+        put_and_render(state, doc, req.id, norm)
     }
 }
 
@@ -2828,7 +2725,7 @@ pub fn excel_toggle_sheet_border(state: &SharedState, id: usize) -> Result<Excel
         let Some(el) = doc.template.items.get(id) else {
             return Err("未找到指定表格元素".into());
         };
-        if el.extra.get("locked").and_then(Value::as_bool) == Some(true) {
+        if multi::locked(el) {
             return Err("该表格已锁定，请先解锁后再修改".into());
         }
         let next = !el.extra.get("outputBorder").and_then(Value::as_bool).unwrap_or(false);
@@ -3065,7 +2962,7 @@ pub fn excel_transform_box(
         if id >= doc.template.items.len() {
             return Err("元素不存在".into());
         }
-        let is_locked = doc.template.items[id].extra.get("locked").and_then(Value::as_bool).unwrap_or(false);
+        let is_locked = multi::locked(&doc.template.items[id]);
         if is_locked
             && !matches!(
                 op,
@@ -3203,7 +3100,7 @@ pub fn excel_transform_box(
                                     target.rotation.unwrap_or(0.0) as f32,
                                 );
                                 nu.extra.insert("maxWidthMm".into(), json!(new_w_mm.max(5.0)));
-                                if target.extra.get("locked").and_then(Value::as_bool) == Some(true) {
+                                if multi::locked(&target) {
                                     nu.extra.insert("locked".into(), json!(true));
                                 }
                                 let mut norm = doc.normalize_element(nu)?;
@@ -3372,6 +3269,21 @@ pub struct MultiPagePreviewResp {
     pub grid_line_infos: Option<Vec<bh_layout::grid::GridLineInfo>>,
 }
 
+impl MultiPagePreviewResp {
+    /// 只有一页、没有格线的（图像、矢量图、外部 G-code）。
+    pub(crate) fn one(w: f32, h: f32, polylines: Vec<Vec<[f32; 2]>>, stats: PathStats) -> Self {
+        MultiPagePreviewResp {
+            page_width_mm: w,
+            page_height_mm: h,
+            page_count: 1,
+            pages_polylines_mm: vec![polylines],
+            guide_polylines_mm: Vec::new(),
+            stats,
+            grid_line_infos: None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteRenderReq {
@@ -3405,6 +3317,45 @@ pub fn flip_page(state: &SharedState, mode: usize, page: usize) -> Result<Option
     Ok(inner.last_pages_machine.get(page).map(|p| tempo::stats(p, &inner.profile)))
 }
 
+/// 笔记、方格页的正文格式。
+fn content_format(charset: &Option<String>, auto_gp: bool, gp_num: i32, first_line_align: LineAlign) -> WordContentFormat {
+    WordContentFormat {
+        charset: charset.clone().or_else(|| Some("GBK".into())),
+        auto_gp,
+        gp_num: gp_num.max(0),
+        first_line_align: Some(first_line_align),
+        extra: Map::new(),
+    }
+}
+
+/// 选的字体和出现比例填进 `pi`：没选用第一个，找不到的换成替代的。
+fn pick_fonts(pi: &mut PageInfo, lib: &mut FontLib, fonts: &[String], chances: &[i32]) {
+    let fonts = if fonts.is_empty() { lib.file_names().next().into_iter().collect() } else { lib.resolve_missing(fonts) };
+    pi.font_chance = Some(if chances.len() == fonts.len() { chances.iter().map(|&c| c.clamp(0, 1000)).collect() } else { vec![20; fonts.len().max(1)] });
+    pi.font_path = Some(fonts);
+}
+
+impl NoteRenderReq {
+    /// 按这份参数排一遍。导出多份时每份换个种子再排，参数和界面上的第 1 份是同一套。
+    pub(crate) fn lay(&self, eng: &mut bh_api::Engine, d: &DefaultConfig, charset: &Option<String>, seed: i64) -> (PageInfo, bh_layout::note::NotePages) {
+        let mut pi = default_note_page_info(d);
+        pi.page_width = self.page_width_mm.max(30.0);
+        pi.page_height = self.page_height_mm.max(30.0);
+        pi.left_gap = self.left_gap_mm.max(0.0);
+        pi.right_gap = self.right_gap_mm.max(0.0);
+        pi.top_gap = self.top_gap_mm.max(0.0);
+        pi.bottom_gap = self.bottom_gap_mm.max(0.0);
+        pi.line_num = self.line_num.max(1);
+        pi.font_size = self.font_size_pct.clamp(5.0, 500.0);
+        pi.space = self.space_mm;
+        pick_fonts(&mut pi, &mut eng.fonts, &self.fonts, &self.chances);
+        let fmt = content_format(charset, self.auto_gp, self.gp_num, self.first_line_align);
+        let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut Rngs::with_seed(seed), fs: &eng.fs, dpi: eng.canvas.dpi };
+        let pages = layout_note_all(&mut ctx, &self.text, &pi, &fmt);
+        (pi, pages)
+    }
+}
+
 pub fn render_note_tab(state: &SharedState, req: NoteRenderReq) -> Result<MultiPagePreviewResp, String> {
     if req.line_num <= 0 {
         return Err("行间距/行数必须大于0".into());
@@ -3418,42 +3369,10 @@ pub fn render_note_tab(state: &SharedState, req: NoteRenderReq) -> Result<MultiP
         return Err("未找到 gcodeFonts 字体目录".into());
     };
     let dpi = eng.canvas.dpi;
-    let mut pi = default_note_page_info(&d);
-    pi.page_width = req.page_width_mm.max(30.0);
-    pi.page_height = req.page_height_mm.max(30.0);
-    pi.left_gap = req.left_gap_mm.max(0.0);
-    pi.right_gap = req.right_gap_mm.max(0.0);
-    pi.top_gap = req.top_gap_mm.max(0.0);
-    pi.bottom_gap = req.bottom_gap_mm.max(0.0);
-    pi.line_num = req.line_num.max(1);
-    pi.font_size = req.font_size_pct.clamp(5.0, 500.0);
-    pi.space = req.space_mm;
-    // / ：所选字体不存在就提示并停止，不悄悄换成别的字体
+    // 所选字体不存在就提示并停止，不悄悄换成别的字体
     ensure_fonts_exist(&mut eng.fonts, &req.fonts, |names| format!("字体{names}不存在，请重新选择。"))?;
-    let fonts = if req.fonts.is_empty() {
-        eng.fonts.file_names().next().into_iter().collect()
-    } else {
-        eng.fonts.resolve_missing(&req.fonts)
-    };
-    pi.font_chance = Some(if req.chances.len() == fonts.len() {
-        req.chances.iter().map(|&c| c.clamp(0, 1000)).collect()
-    } else {
-        vec![20; fonts.len().max(1)]
-    });
-    pi.font_path = Some(fonts);
-
-    let fmt = WordContentFormat {
-        charset: profile.word_format.charset.clone().or_else(|| Some("GBK".into())),
-        auto_gp: req.auto_gp,
-        gp_num: req.gp_num.max(0),
-        first_line_align: Some(req.first_line_align),
-        extra: Map::new(),
-    };
-    let mut rng = Rngs::with_seed(inner.glyph_seed(0, req.reroll));
-    let pages = {
-        let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng, fs: &eng.fs, dpi };
-        layout_note_all(&mut ctx, &req.text, &pi, &fmt)
-    };
+    let seed = inner.glyph_seed(0, req.reroll);
+    let (pi, pages) = req.lay(eng, &d, &profile.word_format.charset, seed);
     // 边距太大、一行都排不下时提示，而不是静默给空页
     if pages.page_count() == 0 && !req.text.trim().is_empty() {
         return Err("行数为0，请检查设置。".into());
@@ -3469,16 +3388,7 @@ pub fn render_note_tab(state: &SharedState, req: NoteRenderReq) -> Result<MultiP
     let pages_polylines_mm: Vec<Vec<Vec<[f32; 2]>>> = if pages.pages_px.is_empty() {
         vec![Vec::new()]
     } else {
-        pages
-            .pages_px
-            .iter()
-            .map(|p| {
-                paths_to_polylines(p)
-                    .into_iter()
-                    .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                    .collect()
-            })
-            .collect()
+        par_map(pages.pages_px.len(), |i| mm_polys(&pages.pages_px[i], dpi))
     };
     let mut guides = Vec::new();
     if req.show_guides {
@@ -3491,17 +3401,9 @@ pub fn render_note_tab(state: &SharedState, req: NoteRenderReq) -> Result<MultiP
     }
     let pg = req.active_page.min(all_machine.len().saturating_sub(1));
     let stats = tempo::stats(&all_machine[pg], &profile);
-    inner.last_pages_machine = all_machine;
-    inner.last_pages_preview_mm = pages_polylines_mm.clone();
+    inner.set_pages(0, all_machine, pages_polylines_mm.clone(), (pi.page_width, pi.page_height), (pi.page_width, pi.page_height));
     inner.last_guide_polylines_mm = guides.clone();
-    inner.last_page_size_mm = (pi.page_width, pi.page_height);
-    inner.last_transform_size_mm = (pi.page_width, pi.page_height);
-    inner.last_ext_shift = (0.0, 0.0);
-    inner.last_active_frontend_mode = 0;
     inner.last_note_req = Some(req);
-    inner.last_sort_paths = false;
-    inner.last_dot_points = None;
-    inner.external_gcode = None;
 
     Ok(MultiPagePreviewResp {
         page_width_mm: pi.page_width,
@@ -3562,17 +3464,7 @@ pub fn build_word_doc(ctx: &mut Ctx, req: &WordRenderReq, d: &DefaultConfig) -> 
     // `pi.space` 保持纸张默认基准（1.0）用于随机字距，`req.char_space_mm` 仅作用于每字的 `char_space_px`，避免双倍叠加
     pi.space = 1.0;
     pi.font_size = 100.0;
-    let fonts = if req.fonts.is_empty() {
-        ctx.fonts.file_names().next().into_iter().collect()
-    } else {
-        ctx.fonts.resolve_missing(&req.fonts)
-    };
-    pi.font_chance = Some(if req.chances.len() == fonts.len() {
-        req.chances.iter().map(|&c| c.clamp(0, 1000)).collect()
-    } else {
-        vec![20; fonts.len().max(1)]
-    });
-    pi.font_path = Some(fonts);
+    pick_fonts(&mut pi, ctx.fonts, &req.fonts, &req.chances);
 
     let indent = ParagraphIndent {
         spe_type: req.spe_type,
@@ -3612,33 +3504,17 @@ pub fn render_word_tab(state: &SharedState, req: WordRenderReq) -> Result<MultiP
     out_canvas.angle = inner.output_angle(1);
     let is_ebb = profile.machine.kind == Some(MachineType::Ebb);
     let all_machine = wdoc.all_machine_paths_for(&out_canvas, is_ebb);
-    let pages_polylines_mm: Vec<Vec<Vec<[f32; 2]>>> = (0..n_pages)
-        .map(|i| {
-            paths_to_polylines(&wdoc.page_paths_px(i))
-                .into_iter()
-                .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                .collect()
-        })
-        .collect();
+    let pages_polylines_mm: Vec<Vec<Vec<[f32; 2]>>> = par_map(n_pages, |i| mm_polys(&wdoc.page_paths_px(i), dpi));
     let pg = req.active_page.min(all_machine.len().saturating_sub(1));
     let stats = tempo::stats(all_machine.get(pg).map_or(&[], Vec::as_slice), &profile);
     let pw = wdoc.page_info.page_width;
     let ph = wdoc.page_info.page_height;
-    inner.last_pages_machine = if all_machine.is_empty() { vec![Vec::new()] } else { all_machine };
-    inner.last_pages_preview_mm = pages_polylines_mm.clone();
-    inner.last_guide_polylines_mm.clear();
-    inner.last_page_size_mm = (pw, ph);
-    inner.last_transform_size_mm = (pw, ph);
-    inner.last_ext_shift = (0.0, 0.0);
-    inner.last_active_frontend_mode = 1;
+    inner.set_pages(1, all_machine, pages_polylines_mm.clone(), (pw, ph), (pw, ph));
     match inner.word_doc.replace(wdoc) {
         Some(old) => commands_ext::word_replaced(&mut inner, &old.marks()),
         None => inner.word_hist.clear(),
     }
     inner.word_key = None;
-    inner.last_sort_paths = false;
-    inner.last_dot_points = None;
-    inner.external_gcode = None;
 
     Ok(MultiPagePreviewResp {
         page_width_mm: pw,
@@ -3812,6 +3688,45 @@ pub struct GridRenderReq {
     pub reroll: bool,
 }
 
+impl GridRenderReq {
+    /// 按这份参数排一遍，用处同 [`NoteRenderReq::lay`]。
+    pub(crate) fn lay(&self, eng: &mut bh_api::Engine, d: &DefaultConfig, charset: &Option<String>, seed: i64) -> (GridTemplate, bh_layout::grid::GridPages) {
+        let mut pi = PageInfo::defaults(d);
+        pi.font_size = self.font_size_pct.clamp(5.0, 500.0);
+        pick_fonts(&mut pi, &mut eng.fonts, &self.fonts, &self.chances);
+        let tpl = GridTemplate {
+            a: Some("当前方格".into()),
+            b: self.width_mm.max(20.0),
+            c: self.height_mm.max(20.0),
+            d: self.row_gap_mm.max(0.0),
+            e: self.col_gap_mm.max(0.0),
+            f: self.cols.max(1),
+            g: self.rows.max(1),
+            h: Some(pi),
+            i: false,
+            extra: Map::new(),
+        };
+        let fmt = content_format(charset, self.auto_gp, self.gp_num, self.first_line_align);
+        let cleaned_input = if self.auto_gp {
+            self.text
+                .replace('\r', "")
+                .split('\n')
+                .map(|l| l.trim_start_matches(|c: char| (c as u32) <= (' ' as u32) || c == '\u{3000}'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.text.replace('\r', "")
+        };
+        let (prepared, mut line_offset) = prepare_grid_content(&cleaned_input, &fmt, tpl.f);
+        for (&start_off, &val) in &self.custom_start_offsets {
+            line_offset.insert(start_off, val);
+        }
+        let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut Rngs::with_seed(seed), fs: &eng.fs, dpi: eng.canvas.dpi };
+        let pages = layout_grid_all_with_row_offsets(&mut ctx, &prepared, &tpl, &line_offset, &self.custom_line_offsets, d);
+        (tpl, pages)
+    }
+}
+
 pub fn render_grid_tab(state: &SharedState, req: GridRenderReq) -> Result<MultiPagePreviewResp, String> {
     let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
     let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
@@ -3822,60 +3737,10 @@ pub fn render_grid_tab(state: &SharedState, req: GridRenderReq) -> Result<MultiP
         return Err("未找到 gcodeFonts 字体目录".into());
     };
     let dpi = eng.canvas.dpi;
-    let mut pi = PageInfo::defaults(&d);
-    pi.font_size = req.font_size_pct.clamp(5.0, 500.0);
-    // / ：所选字体不存在就提示并停止，不悄悄换成别的字体
+    // 所选字体不存在就提示并停止，不悄悄换成别的字体
     ensure_fonts_exist(&mut eng.fonts, &req.fonts, |names| format!("字体{names}不存在，请重新选择。"))?;
-    let fonts = if req.fonts.is_empty() {
-        eng.fonts.file_names().next().into_iter().collect()
-    } else {
-        eng.fonts.resolve_missing(&req.fonts)
-    };
-    pi.font_chance = Some(if req.chances.len() == fonts.len() {
-        req.chances.iter().map(|&c| c.clamp(0, 1000)).collect()
-    } else {
-        vec![20; fonts.len().max(1)]
-    });
-    pi.font_path = Some(fonts);
-
-    let tpl = GridTemplate {
-        a: Some("当前方格".into()),
-        b: req.width_mm.max(20.0),
-        c: req.height_mm.max(20.0),
-        d: req.row_gap_mm.max(0.0),
-        e: req.col_gap_mm.max(0.0),
-        f: req.cols.max(1),
-        g: req.rows.max(1),
-        h: Some(pi),
-        i: false,
-        extra: Map::new(),
-    };
-    let fmt = WordContentFormat {
-        charset: profile.word_format.charset.clone().or_else(|| Some("GBK".into())),
-        auto_gp: req.auto_gp,
-        gp_num: req.gp_num.max(0),
-        first_line_align: Some(req.first_line_align),
-        extra: Map::new(),
-    };
-    let cleaned_input = if req.auto_gp {
-        req.text
-            .replace('\r', "")
-            .split('\n')
-            .map(|l| l.trim_start_matches(|c: char| (c as u32) <= (' ' as u32) || c == '\u{3000}'))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        req.text.replace('\r', "")
-    };
-    let (prepared, mut line_offset) = prepare_grid_content(&cleaned_input, &fmt, tpl.f);
-    for (&start_off, &val) in &req.custom_start_offsets {
-        line_offset.insert(start_off, val);
-    }
-    let mut rng = Rngs::with_seed(inner.glyph_seed(3, req.reroll));
-    let gpages = {
-        let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng, fs: &eng.fs, dpi };
-        layout_grid_all_with_row_offsets(&mut ctx, &prepared, &tpl, &line_offset, &req.custom_line_offsets, &d)
-    };
+    let seed = inner.glyph_seed(3, req.reroll);
+    let (tpl, gpages) = req.lay(eng, &d, &profile.word_format.charset, seed);
     let mut line_infos_vec: Vec<bh_layout::grid::GridLineInfo> = gpages.line_infos.values().copied().collect();
     line_infos_vec.sort_by_key(|li| li.line_index);
     let mut out_canvas = eng.canvas.clone();
@@ -3889,16 +3754,7 @@ pub fn render_grid_tab(state: &SharedState, req: GridRenderReq) -> Result<MultiP
     let pages_polylines_mm: Vec<Vec<Vec<[f32; 2]>>> = if gpages.pages_px.is_empty() {
         vec![Vec::new()]
     } else {
-        gpages
-            .pages_px
-            .iter()
-            .map(|p| {
-                paths_to_polylines(p)
-                    .into_iter()
-                    .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                    .collect()
-            })
-            .collect()
+        par_map(gpages.pages_px.len(), |i| mm_polys(&gpages.pages_px[i], dpi))
     };
 
     let mut guides = Vec::new();
@@ -3916,17 +3772,9 @@ pub fn render_grid_tab(state: &SharedState, req: GridRenderReq) -> Result<MultiP
 
     let pg = req.active_page.min(all_machine.len().saturating_sub(1));
     let stats = tempo::stats(&all_machine[pg], &profile);
-    inner.last_pages_machine = all_machine;
-    inner.last_pages_preview_mm = pages_polylines_mm.clone();
+    inner.set_pages(3, all_machine, pages_polylines_mm.clone(), (tpl.b, tpl.c), (tpl.b, tpl.c));
     inner.last_guide_polylines_mm = guides.clone();
-    inner.last_page_size_mm = (tpl.b, tpl.c);
-    inner.last_transform_size_mm = (tpl.b, tpl.c);
-    inner.last_ext_shift = (0.0, 0.0);
-    inner.last_active_frontend_mode = 3;
     inner.last_grid_req = Some(req);
-    inner.last_sort_paths = false;
-    inner.last_dot_points = None;
-    inner.external_gcode = None;
 
     Ok(MultiPagePreviewResp {
         page_width_mm: tpl.b,
@@ -4116,8 +3964,9 @@ pub fn render_image_tab(
     };
 
     // 预览折线始终在屏幕正向纸面坐标 [0..pw, 0..ph] 中生成，与机器轴向/原点解耦
-    let preview_paths = bh_image::try_process_image_preview_paths(&slot.canvas, &mode, sdpi, sc, slot.internal_scale)
-        .map_err(|e| e.to_string())?;
+    let traced = bh_image::trace_mode(&slot.canvas, &mode, &tr).map_err(|e| e.to_string())?;
+    // 屏幕上的预览固定是纸面方向，和机器的轴向、原点无关
+    let preview_paths = traced.clone().place(&TransformOpts { axes: SvgAxes::default(), ..tr.clone() });
     let w_mm = px2mm(slot.canvas.width as f32 * slot.internal_scale * sc, sdpi);
     let h_mm = px2mm(slot.canvas.height as f32 * slot.internal_scale * sc, sdpi);
     let (raw_w, raw_h) = if matches!(mode, ImageModeConfig::Edge(_)) {
@@ -4133,7 +3982,7 @@ pub fn render_image_tab(
     let machine_paths = if is_ebb {
         screen_paths_to_ebb(&preview_paths, raw_w)
     } else {
-        bh_image::try_process_image_mode(&slot.canvas, &mode, &tr).map_err(|e| e.to_string())?
+        traced.place(&tr)
     };
     let sort_paths = matches!(
         mode,
@@ -4162,27 +4011,12 @@ pub fn render_image_tab(
         let extra = (dwell.max(0.0) as f64 * pts.len() as f64).round() as i64;
         stats.est_seconds += extra;
     }
-    inner.last_pages_machine = vec![machine_paths];
-    inner.last_pages_preview_mm = vec![polylines.clone()];
-    inner.last_guide_polylines_mm.clear();
-    inner.last_page_size_mm = (pw, ph);
     // 边缘图按轮廓自身包围盒平移，其余图像按栅格真实宽高平移，统一使用 `(raw_w, raw_h)` 保证逆映射零偏移
-    inner.last_transform_size_mm = (raw_w, raw_h);
-    inner.last_ext_shift = (0.0, 0.0);
-    inner.last_active_frontend_mode = tab_index;
+    inner.set_pages(tab_index, vec![machine_paths], vec![polylines.clone()], (pw, ph), (raw_w, raw_h));
     inner.last_sort_paths = sort_paths;
     inner.last_dot_points = dot_pts;
-    inner.external_gcode = None;
 
-    Ok(MultiPagePreviewResp {
-        page_width_mm: pw,
-        page_height_mm: ph,
-        page_count: 1,
-        pages_polylines_mm: vec![polylines],
-        guide_polylines_mm: Vec::new(),
-        stats,
-        grid_line_infos: None,
-    })
+    Ok(MultiPagePreviewResp::one(pw, ph, polylines, stats))
 }
 
 pub fn encoding_rs_gbk_fallback(bytes: &[u8]) -> Vec<u8> {
@@ -4248,6 +4082,12 @@ pub fn activate_empty_mode(state: &SharedState, frontend_mode: usize) -> Result<
     {
         let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
         inner.last_pages_machine = vec![Vec::new()];
+        // 上一个页签的东西都清掉：切回去要重新排（不然画面有字、点写却说没有路径），这里导出图片也不带着它
+        inner.last_active_frontend_mode = frontend_mode;
+        inner.last_pages_preview_mm = vec![Vec::new()];
+        inner.last_guide_polylines_mm.clear();
+        inner.last_path_error = None;
+        inner.word_key = None;
         inner.last_dot_points = None;
         inner.external_gcode = None;
     }
@@ -4298,461 +4138,6 @@ fn page_file(p: &Path, i: usize) -> PathBuf {
     p.with_file_name(format!("{stem}_{}.{ext}", i + 1))
 }
 
-/// 只给半径（R）的圆弧：圆心相对起点的位置。`dx`、`dy` 是终点减起点，`cw` 是 G2。
-/// R 是正数走短的那段，负数走长的；算不出来返回 (0, 0)。
-pub(crate) fn arc_center(dx: f32, dy: f32, r: f32, cw: bool) -> (f32, f32) {
-    let d = dx.hypot(dy);
-    if d <= 1e-4 || r == 0.0 {
-        return (0.0, 0.0);
-    }
-    let h = (r * r - d * d / 4.0).max(0.0).sqrt();
-    let side = if cw == (r > 0.0) { 1.0 } else { -1.0 };
-    (dx / 2.0 + side * h * dy / d, dy / 2.0 - side * h * dx / d)
-}
-
-pub fn lex_gcode_words(line: &str) -> Vec<(char, f32)> {
-    let bytes = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_alphabetic() {
-            let letter = (b as char).to_ascii_uppercase();
-            i += 1;
-            while i < bytes.len() && bytes[i] == b' ' {
-                i += 1;
-            }
-            let start = i;
-            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                i += 1;
-            }
-            let mut has_digit = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                has_digit = true;
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    has_digit = true;
-                    i += 1;
-                }
-            }
-            // 注意：G-code 中紧凑写法如 `G1 X10Y20E5` 的 `E` 是挤出机轴字而非科学计数法指数
-            if has_digit {
-                if let Ok(val) = line[start..i].parse::<f32>() {
-                    if val.is_finite() {
-                        out.push((letter, val));
-                    }
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-pub fn parse_external_gcode_str(raw: &str) -> Vec<GcodePath> {
-    parse_external_gcode_with_profile(raw, None)
-}
-
-pub fn parse_external_gcode_with_profile(raw: &str, profile: Option<&MachineProfileConfig>) -> Vec<GcodePath> {
-    let ebb_steps = profile.map_or(80.0, |p| p.ebb.mm_to_steps.max(1) as f32);
-    let profile_grbl_kind = profile.and_then(|p| {
-        (p.machine.kind.unwrap_or(MachineType::Grbl) == MachineType::Grbl).then_some(p.grbl.kind).flatten()
-    });
-    let mut z_up_ref: Option<f32> = profile.and_then(|p| match p.machine.kind.unwrap_or(MachineType::Grbl) {
-        MachineType::Grbl if p.grbl.kind == Some(GrblType::Stepper) && (p.grbl.z_on - p.grbl.z_off).abs() > 1e-4 => {
-            Some(p.grbl.z_off)
-        }
-        MachineType::Marlin if p.marlin.kind == Some(MarlinType::Stepper) && (p.marlin.pen_down_mm - p.marlin.pen_up_mm).abs() > 1e-4 => {
-            Some(p.marlin.pen_up_mm)
-        }
-        MachineType::KAt if p.kat.kind == Some(MarlinType::Stepper) && (p.kat.pen_down_mm - p.kat.pen_up_mm).abs() > 1e-4 => {
-            Some(p.kat.pen_up_mm)
-        }
-        _ => None,
-    });
-    let mut s_up_ref: Option<f32> = profile.and_then(|p| {
-        if p.machine.kind.unwrap_or(MachineType::Grbl) == MachineType::Grbl
-            && p.grbl.kind == Some(GrblType::ServoBachin)
-            && p.grbl.pen_up_pos != p.grbl.pen_down_pos
-        {
-            Some(p.grbl.pen_up_pos as f32)
-        } else {
-            None
-        }
-    });
-
-    // 预扫描是否含 M5 关激光/抬笔指令：凡出现 M5 的文件均为标准激光/主轴/Servo 方言，绝不触发 Bachin 反相舵机猜值
-    let has_m5 = raw.lines().any(|ln| {
-        let stripped = bh_serial::gcode_line::strip_comments(ln);
-        let clean = stripped.trim();
-        !clean.is_empty()
-            && lex_gcode_words(&clean.to_ascii_uppercase())
-                .into_iter()
-                .any(|(ch, v)| ch == 'M' && v.round() as i32 == 5)
-    });
-    let allow_bachin_infer = !has_m5 && !matches!(profile_grbl_kind, Some(GrblType::Laser | GrblType::Servo));
-
-    let mut cur_x = 0.0_f32;
-    let mut cur_y = 0.0_f32;
-    let mut cur_z = 0.0_f32;
-    let mut cur_e = 0.0_f32;
-    let mut relative = false;
-    let mut unit = 1.0_f32;
-    let mut motion_mode: i32 = 0; // 0=G0, 1=G1, 2=G2(CW), 3=G3(CCW)
-    let mut pen_down = false;
-    let mut saw_explicit_pen_cmd = false;
-    let mut saw_any_xy = false;
-    let mut pending_s_val: Option<f32> = None;
-    let mut laser_dwell_armed = false;
-    let mut gpath = GcodePath::new();
-    let mut started_seg = false;
-
-    for raw_line in raw.lines() {
-        let stripped = bh_serial::gcode_line::strip_comments(raw_line);
-        let clean = stripped.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let upper = clean.to_ascii_uppercase();
-
-        // 兼容 EBB (EiBotBoard) 指令文件：`SP,0` 落笔、`SP,1` 抬笔、`SM,dur,s1,s2` / `XM,dur,dx,dy` 步进移动
-        if let Some(rest) = upper.strip_prefix("SP,") {
-            saw_explicit_pen_cmd = true;
-            let state_num = rest.split(',').next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(1);
-            pen_down = state_num == 0;
-            started_seg = false;
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix("XM,") {
-            let parts: Vec<f32> = rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-            if parts.len() >= 3 {
-                saw_any_xy = true;
-                let nx = cur_x + parts[1] / ebb_steps;
-                let ny = cur_y + parts[2] / ebb_steps;
-                if pen_down {
-                    if !started_seg {
-                        gpath.move_to(cur_x, cur_y);
-                        started_seg = true;
-                    }
-                    gpath.line_to(nx, ny);
-                }
-                cur_x = nx;
-                cur_y = ny;
-            }
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix("SM,") {
-            let parts: Vec<f32> = rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-            if parts.len() >= 3 {
-                saw_any_xy = true;
-                let dx = (parts[1] + parts[2]) * 0.5 / ebb_steps;
-                let dy = (parts[1] - parts[2]) * 0.5 / ebb_steps;
-                let nx = cur_x + dx;
-                let ny = cur_y + dy;
-                if pen_down {
-                    if !started_seg {
-                        gpath.move_to(cur_x, cur_y);
-                        started_seg = true;
-                    }
-                    gpath.line_to(nx, ny);
-                }
-                cur_x = nx;
-                cur_y = ny;
-            }
-            continue;
-        }
-
-        let words = lex_gcode_words(&upper);
-        if words.is_empty() {
-            continue;
-        }
-
-        let mut x_word: Option<f32> = None;
-        let mut y_word: Option<f32> = None;
-        let mut z_word: Option<f32> = None;
-        let mut e_word: Option<f32> = None;
-        let mut i_word: f32 = 0.0;
-        let mut j_word: f32 = 0.0;
-        let mut r_word: Option<f32> = None;
-        let mut s_word: Option<f32> = None;
-        let mut m_codes: Vec<i32> = Vec::new();
-        let mut has_g4 = false;
-        let mut has_g92 = false;
-        let mut has_non_motion_g = false;
-
-        for &(letter, val) in &words {
-            match letter {
-                // G91.1（圆弧按增量）、G38.2 这类带小数的不是 G91、G38
-                'G' if val.fract() != 0.0 => {}
-                'G' => {
-                    let g = val.round() as i32;
-                    match g {
-                        0..=3 => motion_mode = g,
-                        4 => has_g4 = true,
-                        10 | 28 | 53 => has_non_motion_g = true,
-                        20 => unit = 25.4,
-                        21 => unit = 1.0,
-                        90 => relative = false,
-                        91 => relative = true,
-                        92 => has_g92 = true,
-                        _ => {}
-                    }
-                }
-                'M' => m_codes.push(val.round() as i32),
-                'X' => x_word = Some(val),
-                'Y' => y_word = Some(val),
-                'Z' => z_word = Some(val),
-                'E' => e_word = Some(val),
-                'I' => i_word = val,
-                'J' => j_word = val,
-                'R' => r_word = Some(val),
-                'S' => s_word = Some(val),
-                _ => {}
-            }
-        }
-
-        if unit != 1.0 {
-            // G20：文件里的长度是英寸
-            for w in [&mut x_word, &mut y_word, &mut z_word, &mut e_word, &mut r_word].into_iter().flatten() {
-                *w *= unit;
-            }
-            i_word *= unit;
-            j_word *= unit;
-        }
-        if has_g92 {
-            if let Some(x) = x_word {
-                cur_x = x;
-            }
-            if let Some(y) = y_word {
-                cur_y = y;
-            }
-            if let Some(z) = z_word {
-                cur_z = z;
-            }
-            if let Some(e) = e_word {
-                cur_e = e;
-            }
-            started_seg = false;
-            continue;
-        }
-        if has_non_motion_g {
-            started_seg = false;
-            continue;
-        }
-        if has_g4 {
-            if laser_dwell_armed {
-                gpath.move_to(cur_x, cur_y);
-                gpath.line_to(cur_x + 0.12, cur_y);
-                laser_dwell_armed = false;
-                pending_s_val = None;
-                started_seg = false;
-            }
-            continue;
-        }
-
-        let eval_spindle_pen = |s: f32, s_up: Option<f32>| -> bool {
-            if let Some(up) = s_up {
-                (s - up).abs() > 0.5
-            } else {
-                s > 0.0
-            }
-        };
-
-        let mut dynamic_laser_m4 = false;
-        for &m in &m_codes {
-            match m {
-                3 | 4 => {
-                    saw_explicit_pen_cmd = true;
-                    let s = s_word.unwrap_or(1000.0);
-                    pen_down = eval_spindle_pen(s, s_up_ref);
-                    if m == 4 {
-                        dynamic_laser_m4 = true;
-                    }
-                    if pen_down {
-                        if allow_bachin_infer && m == 3 && s_word.is_some() && s > 0.0 && s <= 255.0 {
-                            pending_s_val = Some(s);
-                        } else {
-                            pending_s_val = None;
-                        }
-                        laser_dwell_armed = !dynamic_laser_m4 && x_word.is_none() && y_word.is_none();
-                    } else {
-                        pending_s_val = None;
-                        laser_dwell_armed = false;
-                    }
-                    started_seg = false;
-                }
-                5 | 107 => {
-                    saw_explicit_pen_cmd = true;
-                    pen_down = false;
-                    pending_s_val = None;
-                    laser_dwell_armed = false;
-                    started_seg = false;
-                }
-                106 => {
-                    saw_explicit_pen_cmd = true;
-                    pen_down = s_word.unwrap_or(255.0) > 0.0;
-                    started_seg = false;
-                }
-                280 => {
-                    saw_explicit_pen_cmd = true;
-                    if let Some(s) = s_word {
-                        let up_pos = profile.and_then(|p| match p.machine.kind.unwrap_or(MachineType::Grbl) {
-                            MachineType::Marlin => Some(p.marlin.pen_up_pos as f32),
-                            MachineType::KAt => Some(p.kat.pen_up_pos as f32),
-                            _ => None,
-                        });
-                        pen_down = match up_pos {
-                            Some(up) => (s - up).abs() > 0.5,
-                            None => s < 35.0,
-                        };
-                        started_seg = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if x_word.is_none() && y_word.is_none() && z_word.is_none() && e_word.is_none() {
-            if m_codes.is_empty() {
-                if let Some(s) = s_word {
-                    saw_explicit_pen_cmd = true;
-                    pen_down = eval_spindle_pen(s, s_up_ref);
-                    pending_s_val = None;
-                    laser_dwell_armed = pen_down;
-                    started_seg = false;
-                }
-            }
-            continue;
-        }
-
-        if let Some(zv) = z_word {
-            saw_explicit_pen_cmd = true;
-            cur_z = if relative { cur_z + zv } else { zv };
-            let z = cur_z;
-            if x_word.is_none() && y_word.is_none() {
-                if motion_mode == 0 || (!saw_any_xy && z_up_ref.is_none() && z > 0.0) {
-                    z_up_ref = Some(z);
-                    pen_down = false;
-                } else if let Some(z_up) = z_up_ref {
-                    pen_down = (z - z_up).abs() > 0.02;
-                } else {
-                    pen_down = if z < 0.0 { true } else { z > 0.05 && motion_mode == 1 };
-                }
-            } else if let Some(z_up) = z_up_ref {
-                pen_down = (z - z_up).abs() > 0.02;
-            } else {
-                pen_down = if z < 0.0 { true } else { z > 0.05 && motion_mode == 1 };
-            }
-            started_seg = false;
-        } else if x_word.is_none() && y_word.is_none() {
-            if let Some(ev) = e_word {
-                // Marlin E_Stepper 独立抬落笔行
-                saw_explicit_pen_cmd = true;
-                cur_e = if relative { cur_e + ev } else { ev };
-                let e = cur_e;
-                if motion_mode == 0 || (!saw_any_xy && z_up_ref.is_none() && e > 0.0) {
-                    z_up_ref = Some(e);
-                    pen_down = false;
-                } else if let Some(e_up) = z_up_ref {
-                    pen_down = (e - e_up).abs() > 0.02;
-                } else {
-                    pen_down = e > 0.05 && motion_mode == 1;
-                }
-                started_seg = false;
-            }
-            continue;
-        }
-
-        if x_word.is_none() && y_word.is_none() {
-            continue;
-        }
-
-        // 若无 M5 的 Bachin 文件头发送了 `M3 S50`（反相舵机抬笔）紧接着立刻执行 `G0` 空移，自动锁定 `S50` 为抬笔脉宽
-        if motion_mode == 0 && pen_down {
-            if let Some(sv) = pending_s_val.take() {
-                if s_up_ref.is_none() {
-                    s_up_ref = Some(sv);
-                    pen_down = false;
-                }
-            }
-        }
-        laser_dwell_armed = false;
-        saw_any_xy = true;
-
-        let nx = match x_word {
-            Some(v) => if relative { cur_x + v } else { v },
-            None => cur_x,
-        };
-        let ny = match y_word {
-            Some(v) => if relative { cur_y + v } else { v },
-            None => cur_y,
-        };
-        if let Some(s) = s_word {
-            if m_codes.is_empty() {
-                saw_explicit_pen_cmd = true;
-                pen_down = eval_spindle_pen(s, s_up_ref);
-            }
-        }
-
-        let drawing = motion_mode >= 1 && (pen_down || !saw_explicit_pen_cmd);
-        if drawing {
-            pending_s_val = None;
-            if !started_seg {
-                gpath.move_to(cur_x, cur_y);
-                started_seg = true;
-            }
-            if let Some(r) = r_word.filter(|_| motion_mode >= 2 && i_word == 0.0 && j_word == 0.0) {
-                (i_word, j_word) = arc_center(nx - cur_x, ny - cur_y, r, motion_mode == 2);
-            }
-            if (motion_mode == 2 || motion_mode == 3) && (i_word != 0.0 || j_word != 0.0) {
-                let cx = cur_x + i_word;
-                let cy = cur_y + j_word;
-                let r = (cur_x - cx).hypot(cur_y - cy);
-                if r > 1e-4 {
-                    let a0 = (cur_y - cy).atan2(cur_x - cx);
-                    let sweep = if (nx - cur_x).hypot(ny - cur_y) <= 1e-4 {
-                        if motion_mode == 2 {
-                            -std::f32::consts::TAU
-                        } else {
-                            std::f32::consts::TAU
-                        }
-                    } else {
-                        let a1 = (ny - cy).atan2(nx - cx);
-                        let mut sw = a1 - a0;
-                        if motion_mode == 2 {
-                            if sw >= -1e-5 {
-                                sw -= std::f32::consts::TAU;
-                            }
-                        } else if sw <= 1e-5 {
-                            sw += std::f32::consts::TAU;
-                        }
-                        sw
-                    };
-                    let steps = ((sweep.abs() * r / 0.5).ceil() as usize).clamp(6, 128);
-                    for s in 1..steps {
-                        let ang = a0 + sweep * (s as f32 / steps as f32);
-                        gpath.line_to(cx + r * ang.cos(), cy + r * ang.sin());
-                    }
-                }
-                gpath.line_to(nx, ny);
-            } else {
-                gpath.line_to(nx, ny);
-            }
-        } else {
-            started_seg = false;
-        }
-
-        cur_x = nx;
-        cur_y = ny;
-    }
-
-    if gpath.types.is_empty() { Vec::new() } else { vec![gpath] }
-}
-
 /// 保存用户文件：先写同目录的临时文件、刷到盘上，再换名覆盖。
 /// 直接 `fs::write` 会先把原文件清空再写：磁盘满、U 盘拔掉、程序被杀时，原来的模板 / 文档只剩半个，旧内容也没了。
 pub fn write_file_atomic(path: impl AsRef<std::path::Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -4785,10 +4170,7 @@ pub fn load_external_gcode(state: &SharedState, path: String) -> Result<MultiPag
     let shift_y = if stats.bbox_mm[1] < 0.0 { -stats.bbox_mm[1] + 5.0 } else { 0.0 };
     let pw = (stats.bbox_mm[2] + shift_x).max(210.0);
     let ph = (stats.bbox_mm[3] + shift_y).max(297.0);
-    let polylines: Vec<Vec<[f32; 2]>> = paths_to_polylines(&paths)
-        .into_iter()
-        .map(|seg| seg.into_iter().map(|[x, y]| [x + shift_x, y + shift_y]).collect())
-        .collect();
+    let polylines: Vec<Vec<[f32; 2]>> = polylines(&paths, |[x, y]| [x + shift_x, y + shift_y]);
     inner.external_gcode = Some((path, raw));
     inner.last_dot_points = None;
     // 别的页签留下的横线、排序设置不带过来（导出图片时会叠上去）
@@ -4800,15 +4182,7 @@ pub fn load_external_gcode(state: &SharedState, path: String) -> Result<MultiPag
     inner.last_transform_size_mm = (pw, ph);
     inner.last_ext_shift = (shift_x, shift_y);
 
-    Ok(MultiPagePreviewResp {
-        page_width_mm: pw,
-        page_height_mm: ph,
-        page_count: 1,
-        pages_polylines_mm: vec![polylines],
-        guide_polylines_mm: Vec::new(),
-        stats,
-        grid_line_infos: None,
-    })
+    Ok(MultiPagePreviewResp::one(pw, ph, polylines, stats))
 }
 
 pub fn clear_external_gcode(state: &SharedState) -> Result<(), String> {
@@ -5407,44 +4781,16 @@ pub fn boot() -> SharedState {
         doc: Arc::clone(&shared_doc),
         inner: Arc::new(Mutex::new(AppInner {
             app_dir,
-            default_cfg,
             config_dir,
             autosave,
             text_autosave,
             machines,
-            profile,
             gfont_list,
             ttf_fonts: TtfFonts::system(),
             api_bound,
-            media: None,
-            last_pages_machine: vec![Vec::new()],
-            last_pages_preview_mm: vec![Vec::new()],
-            last_guide_polylines_mm: Vec::new(),
-            last_page_size_mm: (210.0, 297.0),
-            last_transform_size_mm: (210.0, 297.0),
-            last_canvas_landscape: false,
-            last_canvas_angle_deg: 0.0,
-            last_origin_offset_mm: (0.0, 0.0),
-            last_ext_shift: (0.0, 0.0),
-            last_active_frontend_mode: 2,
-            last_excel_revision: 0,
-            last_sort_paths: false,
-            last_path_error: None,
-            last_dot_points: None,
-            external_gcode: None,
-            font_catalog_cache: None,
-            word_doc: None,
-            word_hist: Default::default(),
-            word_key: None,
-            last_note_req: None,
-            last_grid_req: None,
             startup_tool,
             startup_machine_pick,
-            pending_api_open: None,
-            output_angles: HashMap::new(),
-            glyph_seeds: HashMap::new(),
-            picks: None,
-            rewrite_more: Vec::new(),
+            ..AppInner::blank(default_cfg, profile)
         })),
         serial,
         export_cancel: Arc::new(AtomicBool::new(false)),
@@ -5513,7 +4859,7 @@ pub(crate) mod tests {
     /// 原始路径旋转 90° 后，屏幕预览里向右的线段应变成向下（顺时针），且包围盒左上角不动。
     fn screen_preview(raw: Vec<bh_svg::Path>) -> Vec<Vec<[f32; 2]>> {
         let screen_axes = SvgAxes { origin: SvgOrigin::LeftUp, swap_xy: false, x_rev: false, y_rev: true };
-        paths_to_polylines(&svg_paths_to_gcode(&to_generator_paths(raw, &screen_axes)))
+        paths_to_polylines(&svg_paths_to_gcode(to_generator_paths(raw, &screen_axes)))
     }
 
     #[test]
@@ -5575,7 +4921,7 @@ pub(crate) mod tests {
         // 整表字号改成 7，表格扩成 3 列 × 3 行
         let mut new_base = base.clone();
         new_base.line_gap = 7.0;
-        let merged = merged_cell_infos(&el, &new_base, &d, 3, 3).expect("有单独设置的格子");
+        let merged = merged_sheet_infos_for_page(&el, &new_base, &d, 3, 3, 0, 3).map(|x| x.1).expect("有单独设置的格子");
         let grid: Vec<Vec<PageInfo>> = serde_json::from_value(merged).unwrap();
         assert_eq!(grid.len(), 3);
         assert!(grid.iter().all(|col| col.len() == 3));
@@ -5594,7 +4940,7 @@ pub(crate) mod tests {
         let (old, base) = sheet_with_custom_cell(&d);
         let mut new_base = base.clone();
         new_base.line_gap = 7.0;
-        let infos = merged_cell_infos(&old, &new_base, &d, 3, 3).unwrap();
+        let infos = merged_sheet_infos_for_page(&old, &new_base, &d, 3, 3, 0, 3).map(|x| x.1).unwrap();
         let mut extra = Map::new();
         extra.insert("col".into(), json!(3));
         extra.insert("row".into(), json!(3));
@@ -5627,10 +4973,10 @@ pub(crate) mod tests {
         // 没有单独设置的格子：交给 normalize_element 统一补齐
         let uniform = json!([[base, base], [base, base]]);
         el.extra.insert("infos".into(), uniform);
-        assert!(merged_cell_infos(&el, &base, &d, 2, 2).is_none());
+        assert!(merged_sheet_infos_for_page(&el, &base, &d, 2, 2, 0, 2).map(|x| x.1).is_none());
         // 没有 infos（新建或旧版元素）
         el.extra.remove("infos");
-        assert!(merged_cell_infos(&el, &base, &d, 2, 2).is_none());
+        assert!(merged_sheet_infos_for_page(&el, &base, &d, 2, 2, 0, 2).map(|x| x.1).is_none());
     }
 
     #[test]
@@ -6112,6 +5458,12 @@ G0G90 Z0.0F2000
             let d = k.state.doc.lock().unwrap();
             assert_eq!((d.template.axes_pos_x, d.template.bg_image.as_deref(), d.template.items.len()), (Some(12.0), Some("QUJD"), 2));
         }
+        // 两边的分组号都从 1 排起：合并后不能混成一组
+        let k2 = crate::testkit::kit("merge_group", MachineType::Grbl);
+        let g = r#"{"items":[{"type":"vector","x":1,"y":1,"shape":"line","pts":[[0,0],[20,0]],"group":1},{"type":"vector","x":1,"y":9,"shape":"line","pts":[[0,0],[20,0]],"group":1}]}"#;
+        load_template_from_str_with(&k2.state, g, false).unwrap();
+        load_template_from_str_with(&k2.state, g, true).unwrap();
+        assert_eq!(k2.state.doc.lock().unwrap().template.items.iter().map(multi::group_of).collect::<Vec<_>>(), [Some(1), Some(1), Some(2), Some(2)]);
         // 不是模板的 JSON：不打开，画布还在
         for bad in ["{}", r#"{"name":"x"}"#, r#"{"items":3}"#] {
             for merge in [false, true] {
@@ -6179,45 +5531,7 @@ G0G90 Z0.0F2000
         SharedState {
             doc: Arc::new(Mutex::new(doc)),
             inner: Arc::new(Mutex::new(AppInner {
-                app_dir: None,
-                default_cfg: d.clone(),
-                config_dir: None,
-                autosave: None,
-                text_autosave: None,
-                machines: Vec::new(),
-                profile: prof.clone(),
-                gfont_list: Vec::new(),
-                ttf_fonts: TtfFonts::none(),
-                api_bound: false,
-                media: None,
-                last_pages_machine: vec![Vec::new()],
-                last_pages_preview_mm: vec![Vec::new()],
-                last_guide_polylines_mm: Vec::new(),
-                last_page_size_mm: (210.0, 297.0),
-                last_transform_size_mm: (210.0, 297.0),
-                last_canvas_landscape: false,
-                last_canvas_angle_deg: 0.0,
-                last_origin_offset_mm: (0.0, 0.0),
-                last_ext_shift: (0.0, 0.0),
-                last_active_frontend_mode: 2,
-                last_excel_revision: 0,
-                last_sort_paths: false,
-                last_path_error: None,
-                last_dot_points: None,
-                external_gcode: None,
-                font_catalog_cache: None,
-                word_doc: None,
-                word_hist: Default::default(),
-            word_key: None,
-                last_note_req: None,
-                last_grid_req: None,
-                startup_tool: None,
-                startup_machine_pick: false,
-                pending_api_open: None,
-                output_angles: HashMap::new(),
-                glyph_seeds: HashMap::new(),
-            picks: None,
-            rewrite_more: Vec::new(),
+                ..AppInner::blank(d.clone(), prof.clone())
             })),
             serial: Arc::new(Mutex::new(SerialManager::new(prof))),
             export_cancel: Arc::new(AtomicBool::new(false)),

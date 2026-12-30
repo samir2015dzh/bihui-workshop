@@ -322,36 +322,10 @@ pub fn dot_machine_points_mm(
         return raw.into_iter().map(|[x0, y0]| [y0, w_mm - x0]).collect();
     }
 
-    let (ox, oy) = match axes.origin {
-        bh_svg::Origin::LeftUp => (0.0_f32, 0.0_f32),
-        bh_svg::Origin::RightUp => (w_mm, 0.0),
-        bh_svg::Origin::LeftDown => (0.0, -h_mm),
-        bh_svg::Origin::RightDown => (w_mm, -h_mm),
-    };
-    let mut tx = -ox;
-    let mut ty = -oy;
-    if axes.swap_xy {
-        if axes.x_rev { ty = -ty; }
-        if axes.y_rev { tx = -tx; }
-        std::mem::swap(&mut tx, &mut ty);
-    } else {
-        if axes.x_rev { tx = -tx; }
-        if axes.y_rev { ty = -ty; }
-    }
-
+    let (tx, ty) = axes.offset(w_mm, h_mm);
     raw.into_iter()
-        .map(|[px, py]| {
-            let mut x = px;
-            let mut y = -py;
-            if axes.swap_xy {
-                std::mem::swap(&mut x, &mut y);
-            }
-            if axes.x_rev {
-                x = -x;
-            }
-            if axes.y_rev {
-                y = -y;
-            }
+        .map(|[x, y]| {
+            let (x, y) = axes.turn(x, -y);
             [x + tx, y + ty]
         })
         .collect()

@@ -69,22 +69,11 @@ pub struct Options {
     pub sort: bool,
 }
 
-/// 一行 G-code 是从哪来的。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LineTag {
-    pub src: Src,
-    /// 这条路径里的第几笔（从 0 起）。
-    pub stroke: u32,
-}
-
 /// 生成 G-code。
 pub fn generate(paths: &[Path], opt: Options, s: &GenSettings, d: &Dialect) -> String {
-    generate_tagged(paths, opt, s, d).0
-}
-
-/// 生成 G-code，并给出每一行的来源（和输出逐行对应；开头、结尾等不属于任何一笔的行是 `None`）。
-pub fn generate_tagged(paths: &[Path], opt: Options, s: &GenSettings, d: &Dialect) -> (String, Vec<Option<LineTag>>) {
     let mut w = Writer::new(s, d);
+    // 一个点一行，约 30 字节
+    w.out.reserve(paths.iter().map(|p| p.types.len() * 30 + 60).sum::<usize>() + 256);
     w.start();
     let sorted;
     let list: &[Path] = if opt.sort {
@@ -99,8 +88,7 @@ pub fn generate_tagged(paths: &[Path], opt: Options, s: &GenSettings, d: &Dialec
     let shaper = s.tip.as_ref().zip(w.lift());
     for p in list {
         if let (Some((t, l)), SrcKind::Text) = (shaper, p.src.kind) {
-            for (i, pts) in split(p).iter().enumerate() {
-                w.tag = Some(LineTag { src: p.src, stroke: i as u32 });
+            for pts in &split(p) {
                 w.shaped(t, l, pts);
                 // 笔锋收笔停在半轻的深度：下一笔哪怕正好从这儿起，也要重新抬笔、落笔，不能接着用收笔的深度写
                 if !pts.is_empty() {
@@ -110,8 +98,6 @@ pub fn generate_tagged(paths: &[Path], opt: Options, s: &GenSettings, d: &Dialec
             }
             continue;
         }
-        let mut stroke = 0u32;
-        let mut seen_move = false;
         // 一条路径开头、或者移动点坏了（NaN、太远）被丢掉以后：下一个画线点得先抬笔走过去再落笔，
         // 不然从上一笔的末尾直接画过去，纸上多一道线（预览里却看不到）
         let mut need_move = true;
@@ -122,11 +108,6 @@ pub fn generate_tagged(paths: &[Path], opt: Options, s: &GenSettings, d: &Dialec
             }
             let t = if t == LINE && need_move { MOVE } else { t };
             need_move = false;
-            if t == MOVE {
-                stroke += u32::from(seen_move);
-                seen_move = true;
-            }
-            w.tag = Some(LineTag { src: p.src, stroke });
             if x != lx || y != ly {
                 lx = x;
                 ly = y;
@@ -145,9 +126,8 @@ pub fn generate_tagged(paths: &[Path], opt: Options, s: &GenSettings, d: &Dialec
             }
         }
     }
-    w.tag = None;
     w.end();
-    (w.out, w.tags)
+    w.out
 }
 
 /// 一条路径里的每一笔。
@@ -375,6 +355,30 @@ struct Lift {
     speed: i32,
 }
 
+/// 方言的落笔 / 抬笔指令。
+fn pen_line(s: &GenSettings, d: &Dialect, up: bool) -> String {
+    match d {
+        Dialect::Grbl(g) => commands::grbl::pen(g, up),
+        Dialect::Marlin(m) => commands::marlin::pen(m, up),
+        Dialect::Kat(_) => commands::kat::pen(up),
+        Dialect::Ebb(_) => {
+            let delay = if up { s.tool_off_delay } else { s.tool_on_delay };
+            format!("SP,{},{}", i32::from(up), (delay * 1000.0) as i32)
+        }
+    }
+}
+
+/// 落笔后（`on`）/ 抬笔后的等待；不用等、或等待已经写在 `SP` 里（EBB）时没有这一行。
+fn delay_line(s: &GenSettings, d: &Dialect, on: bool) -> Option<String> {
+    let v = if on { s.tool_on_delay } else { s.tool_off_delay };
+    match d {
+        _ if v <= 0.0 => None,
+        Dialect::Grbl(_) => Some(format!("G4 P{}", g_float(v))),
+        Dialect::Marlin(_) | Dialect::Kat(_) => Some(format!("G4 P{}", (v * 1000.0) as i32)),
+        Dialect::Ebb(_) => None,
+    }
+}
+
 /// 输出状态：方言 + EBB 的位置记账。
 struct Writer<'a> {
     s: &'a GenSettings,
@@ -382,9 +386,11 @@ struct Writer<'a> {
     app: AppSettings,
     rot: Option<Affine>,
     out: String,
-    /// 当前写的行属于哪一笔。
-    tag: Option<LineTag>,
-    tags: Vec<Option<LineTag>>,
+    /// 抬笔、落笔连同等待，和空走、画线的速度：每一笔都一样，开头算好。
+    up: String,
+    down: String,
+    jog: String,
+    feed: String,
     // EBB
     last: (f32, f32),
     err: [f32; 2],
@@ -400,14 +406,27 @@ impl<'a> Writer<'a> {
             a.concatenate(&Affine::rotate_instance(to_radians(s.rotate as f64)));
             a
         });
-        Writer { s, d, app: s.app(), rot, out: String::new(), tag: None, tags: Vec::new(), last: (0.0, 0.0), err: [0.0; 2], steps: (0, 0), pen_down: false }
+        let ends = |up: bool| pen_line(s, d, up) + "\r\n" + &delay_line(s, d, !up).map_or_else(String::new, |l| l + "\r\n");
+        Writer {
+            up: ends(true),
+            down: ends(false),
+            jog: format!("F{}\r\n", s.jog_speed),
+            feed: format!("F{}\r\n", s.feed_rate),
+            s,
+            d,
+            app: s.app(),
+            rot,
+            out: String::new(),
+            last: (0.0, 0.0),
+            err: [0.0; 2],
+            steps: (0, 0),
+            pen_down: false,
+        }
     }
 
     fn line(&mut self, l: &str) {
         self.out.push_str(l);
         self.out.push_str("\r\n");
-        // 自定义起止 G-code 可能自带换行，一次写出多行
-        self.tags.extend(std::iter::repeat_n(self.tag, 1 + l.matches('\n').count()));
     }
 
     /// 输出自定义起止 G-code：保留空串输出一行空行；
@@ -449,15 +468,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn pen_cmd(&self, up: bool) -> String {
-        match self.d {
-            Dialect::Grbl(g) => commands::grbl::pen(g, up),
-            Dialect::Marlin(m) => commands::marlin::pen(m, up),
-            Dialect::Kat(_) => commands::kat::pen(up),
-            Dialect::Ebb(_) => unreachable!("EBB 的抬落笔走自己的写法"),
-        }
-    }
-
     /// 靠步进升降笔的机器：轴名、落笔位置、抬笔位置、升降速度。
     fn lift(&self) -> Option<Lift> {
         use bh_serial::{GrblPenType, MarlinPenType};
@@ -487,7 +497,9 @@ impl<'a> Writer<'a> {
         let z = |a: &tip::At| fmt::decimal3(l.down + dir * a.dz);
         let first = format!("G1G90 {}{}F{}", l.axis, z(&way[0].2), l.speed);
         self.line(&first);
-        self.delay(true);
+        if let Some(l) = delay_line(self.s, self.d, true) {
+            self.line(&l);
+        }
         for (x, y, a) in &way[1..] {
             let mut p = [*x, *y];
             if let Some(r) = &self.rot {
@@ -509,7 +521,7 @@ impl<'a> Writer<'a> {
                 self.line("G90");
                 let f = format!("F{}", self.s.feed_rate);
                 self.line(&f);
-                let up = self.pen_cmd(true);
+                let up = pen_line(self.s, self.d, true);
                 self.line(&up);
             }
             Dialect::Marlin(_) => {
@@ -533,8 +545,7 @@ impl<'a> Writer<'a> {
 
     /// 输出当前方言的作业收尾指令（抬笔、归位、自定义结尾指令）。
     fn end(&mut self) {
-        self.dialect_pen(true);
-        self.delay(false);
+        self.pen_up();
         match self.d {
             Dialect::Grbl(_) => {
                 let h = self.home_line(commands::grbl::home());
@@ -586,48 +597,16 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// 方言 `c()`（落笔）/ `d()`（抬笔）。
-    fn dialect_pen(&mut self, up: bool) {
-        if let Dialect::Ebb(_) = self.d {
-            let delay = if up { self.s.tool_off_delay } else { self.s.tool_on_delay };
-            let l = format!("SP,{},{}", if up { 1 } else { 0 }, (delay * 1000.0) as i32);
-            self.line(&l);
-            self.pen_down = !up;
-        } else {
-            let l = self.pen_cmd(up);
-            self.line(&l);
-        }
-    }
-
-    /// 按当前方言输出落笔后或抬笔后延时指令。
-    fn delay(&mut self, on: bool) {
-        let v = if on { self.s.tool_on_delay } else { self.s.tool_off_delay };
-        if v <= 0.0 {
-            return;
-        }
-        match self.d {
-            Dialect::Grbl(_) => {
-                let l = format!("G4 P{}", g_float(v));
-                self.line(&l);
-            }
-            Dialect::Marlin(_) | Dialect::Kat(_) => {
-                let l = format!("G4 P{}", (v * 1000.0) as i32);
-                self.line(&l);
-            }
-            Dialect::Ebb(_) => {}
-        }
-    }
-
-    /// 落笔并等待设定延时。
+    /// 落笔 + 落笔等待。
     fn pen_down(&mut self) {
-        self.dialect_pen(false);
-        self.delay(true);
+        self.out.push_str(&self.down);
+        self.pen_down = true;
     }
 
-    /// 抬笔并等待设定延时。
+    /// 抬笔 + 抬笔等待。
     fn pen_up(&mut self) {
-        self.dialect_pen(true);
-        self.delay(false);
+        self.out.push_str(&self.up);
+        self.pen_down = false;
     }
 
     /// 输出单点移动指令：先应用全局旋转，再按当前方言格式化坐标行。
@@ -639,12 +618,11 @@ impl<'a> Writer<'a> {
         let (x, y) = (p[0], p[1]);
         match self.d {
             Dialect::Grbl(_) | Dialect::Marlin(_) | Dialect::Kat(_) => {
-                let l = if rapid {
-                    format!("G0 X{}Y{}F{}", fmt::decimal3(x), fmt::decimal3(y), self.s.jog_speed)
-                } else {
-                    format!("G1 X{}Y{}F{}", fmt::decimal3(x), fmt::decimal3(y), self.s.feed_rate)
-                };
-                self.line(&l);
+                self.out.push_str(if rapid { "G0 X" } else { "G1 X" });
+                fmt::push_decimal3(&mut self.out, x);
+                self.out.push('Y');
+                fmt::push_decimal3(&mut self.out, y);
+                self.out.push_str(if rapid { &self.jog } else { &self.feed });
             }
             Dialect::Ebb(e) => {
                 let dx = x - self.last.0;

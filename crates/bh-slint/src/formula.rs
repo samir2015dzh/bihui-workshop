@@ -87,6 +87,16 @@ impl Formula {
         let r = crate::ocr::waiting("正在识别公式…", move |s, stop| bh_desk::ocr::formula(s, &f.rgba, f.w, f.h, stop)).await;
         match r {
             Ok((t, yuan)) => {
+                let now = self.v.s("latex");
+                let t = if !self.wrote.get() || now.trim().is_empty() {
+                    t
+                } else {
+                    match dlg::choose("公式认出来了", "输入框里已经有公式。认出来的这条放哪儿？换掉的不能撤销。", "接在后面", "换掉原来的", false).await {
+                        Some(true) => format!("{now} {t}"),
+                        Some(false) => t,
+                        None => return,
+                    }
+                };
                 self.v.set("latex", t);
                 self.wrote.set(true);
                 self.preview();

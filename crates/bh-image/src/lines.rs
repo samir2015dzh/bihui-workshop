@@ -103,11 +103,6 @@ fn scan_vertical(w: usize, h: usize, mask: &[u8], step: f32) -> Vec<Path> {
     out
 }
 
-/// 生成像素坐标系下的实心图轮廓 + 排线路径（原图一个像素画到纸上 1 倍），见 [`lines_paths_scaled`]。
-pub fn lines_paths(img: &RasterCanvas, opts: &LinesOpts) -> Vec<Path> {
-    lines_paths_scaled(img, opts, 1.0)
-}
-
 /// 生成像素坐标系下的实心图轮廓 + 排线路径。`paper_k` 是原图一个像素画到纸上放大的倍数
 /// （内部缩放 × 用户缩放）：「每毫米几行」要除掉它才是纸上的行距。以前行距按像素向下取整、不管缩放，
 /// 线距成了设定值的好几倍或几分之一。

@@ -63,20 +63,11 @@ impl GridPages {
         let Some(p) = self.pages_px.get(page) else {
             return Vec::new();
         };
-        if ebb {
-            canvas.to_machine_mm_ebb(tpl.b, tpl.c, p.clone())
-        } else {
-            canvas.to_machine_mm(tpl.b, tpl.c, p.clone())
-        }
-    }
-
-    /// 全部页交给 G-code 生成器的路径（对应 `GridTab.getExportGcodeGenerator`）。
-    pub fn all_machine_paths(&self, tpl: &GridTemplate, canvas: &Canvas) -> Vec<Vec<Path>> {
-        self.all_machine_paths_for(tpl, canvas, false)
+        canvas.to_machine_mm(tpl.b, tpl.c, p.clone(), ebb)
     }
 
     pub fn all_machine_paths_for(&self, tpl: &GridTemplate, canvas: &Canvas, ebb: bool) -> Vec<Vec<Path>> {
-        (0..self.pages_px.len()).map(|i| self.machine_paths_for(i, tpl, canvas, ebb)).collect()
+        crate::par_map(self.pages_px.len(), |i| self.machine_paths_for(i, tpl, canvas, ebb))
     }
 }
 
@@ -197,24 +188,6 @@ pub fn layout_grid_all_with_row_offsets(
         }
     }
     GridPages { pages_px, line_infos }
-}
-
-/// 排单页方格，返回下一页起始字符下标（排完返回 -1）。
-#[allow(clippy::too_many_arguments)]
-pub fn layout_grid_page(
-    ctx: &mut Ctx,
-    content: &str,
-    tpl: &GridTemplate,
-    out: &mut Vec<Path>,
-    line_offset: &HashMap<i32, i32>,
-    start_idx: i32,
-    page_idx: i32,
-    line_infos: &mut HashMap<i32, GridLineInfo>,
-    d: &DefaultConfig,
-) -> i32 {
-    let empty = HashMap::new();
-    let t: Vec<u16> = content.encode_utf16().collect();
-    layout_grid_page_inner(ctx, &t, tpl, out, line_offset, &empty, start_idx, page_idx, line_infos, d)
 }
 
 #[allow(clippy::too_many_arguments)]

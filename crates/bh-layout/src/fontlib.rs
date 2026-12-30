@@ -117,6 +117,8 @@ pub struct FontLib {
     files: Vec<PathBuf>,
     fonts: Vec<Font>,
     by_name: HashMap<String, Option<usize>>,
+    /// 上次用这套字体排好的画布元素；换了字体库就跟着没了。
+    pub(crate) laid: crate::page::LaidPage,
 }
 
 /// 先精确比，不等时去控制符、忽略大小写或取末尾文件名比。
@@ -136,7 +138,7 @@ pub fn same_font_name(file: &str, wanted: &str) -> bool {
 
 impl FontLib {
     pub fn empty() -> FontLib {
-        FontLib { files: Vec::new(), fonts: Vec::new(), by_name: HashMap::new() }
+        FontLib { files: Vec::new(), fonts: Vec::new(), by_name: HashMap::new(), laid: Default::default() }
     }
 
     /// 广度优先列出目录（含子目录）下扩展名为 `gfont` 的文件，按不区分大小写的文件名稳定排序以保证跨平台一致。
@@ -170,7 +172,7 @@ impl FontLib {
                 }
             }
         }
-        Ok(FontLib { files, fonts: Vec::new(), by_name: HashMap::new() })
+        Ok(FontLib { files, fonts: Vec::new(), by_name: HashMap::new(), laid: Default::default() })
     }
 
     pub fn file_names(&self) -> impl Iterator<Item = String> + '_ {
@@ -239,31 +241,6 @@ impl FontLib {
                 })
             })
             .collect()
-    }
-
-    /// 找出 `text` 中在所选 `font_names` 全部字体里均缺失（且非空白控制符）的不重复字符列表（）。
-    pub fn find_missing_chars(&mut self, font_names: &[String], text: &str) -> Vec<char> {
-        if font_names.is_empty() {
-            return Vec::new();
-        }
-        let ids: Vec<usize> = font_names.iter().filter_map(|n| self.load(n)).collect();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        let mut missing = Vec::new();
-        let mut seen = HashSet::new();
-        for ch in text.chars() {
-            if ch.is_whitespace() || ch.is_control() || ch == '\u{3000}' || !seen.insert(ch) {
-                continue;
-            }
-            let supported = u16::try_from(ch as u32)
-                .ok()
-                .is_some_and(|u| ids.iter().any(|&id| self.fonts[id].has(u)));
-            if !supported {
-                missing.push(ch);
-            }
-        }
-        missing
     }
 
     /// 完整检查 `text` 在所选 `font_names` 中的缺字情况（返回全部字体共同缺字、每款字体各自缺字明细及损坏字体列表）。

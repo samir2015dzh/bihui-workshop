@@ -228,9 +228,6 @@ impl LineArt {
                     me.regen();
                 }
             } else {
-                if !crate::dlg::is_open(&*me) {
-                    return;
-                }
                 if crate::dlg::paint_ok(&*me) {
                     me.paint();
                 }
@@ -750,11 +747,7 @@ pub fn open(pic: Picture, width_mm: Option<f32>) {
                 } == o
             })
             .unwrap_or(0);
-        let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-            &pic.thumb,
-            pic.thumb_w,
-            pic.thumb_h,
-        ));
+        let img = crate::dlg::rgba(&pic.thumb, pic.thumb_w, pic.thumb_h);
         board::clear();
         board::cursor(1);
         board::eat_wheel(true);

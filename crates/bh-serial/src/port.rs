@@ -109,19 +109,9 @@ impl Port {
         self.transport.as_ref().is_some_and(|t| t.is_open())
     }
 
-    /// 标准 字段 `a`（收行线程靠它决定继续不继续）。
-    pub fn opened_flag(&self) -> bool {
-        self.opened
-    }
-
     /// 字节攒进发送缓冲，不立即写。
     pub fn queue(&mut self, text: &str) {
         self.tx.extend_from_slice(text.as_bytes());
-    }
-
-    /// 发送缓冲里还没写出的字节。
-    pub fn pending_tx(&self) -> &[u8] {
-        &self.tx
     }
 
     /// 把发送缓冲一次性写出并清空。

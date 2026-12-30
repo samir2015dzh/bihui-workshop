@@ -6,12 +6,12 @@
 
 use std::path::{Path, PathBuf};
 
-use bh_config::model::{GrblType, MachineType, MarlinType, Position};
+use bh_config::model::{MachineType, Position};
 use bh_config::MachineProfileConfig;
 use bh_gfont::shp::{gfont_to_shp, shp_to_gfont, ShpExportOptions, ShpImportOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::lex_gcode_words;
+use crate::gread::{Reader, Step};
 
 /// 解析形如 `"1~5、8、11-13, 15"` 的 1-based 页码表达式，返回去重保序（或按段展开）的 0-based 页索引列表。
 pub fn parse_page_ranges(spec: &str, page_count: usize) -> Result<Vec<usize>, String> {
@@ -334,447 +334,39 @@ pub fn build_stream_trace_segs_with_ctx(
     tc: &StreamTraceContext,
 ) -> Vec<StreamTraceSeg> {
     let is_kat = profile.machine.kind == Some(MachineType::KAt);
-    let ebb_steps = profile.ebb.mm_to_steps.max(1) as f32;
-    let profile_grbl_kind = (profile.machine.kind.unwrap_or(MachineType::Grbl) == MachineType::Grbl)
-        .then_some(profile.grbl.kind)
-        .flatten();
-    let mut z_up_ref: Option<f32> = match profile.machine.kind.unwrap_or(MachineType::Grbl) {
-        MachineType::Grbl if profile.grbl.kind == Some(GrblType::Stepper) && (profile.grbl.z_on - profile.grbl.z_off).abs() > 1e-4 => {
-            Some(profile.grbl.z_off)
-        }
-        MachineType::Marlin if profile.marlin.kind == Some(MarlinType::Stepper) && (profile.marlin.pen_down_mm - profile.marlin.pen_up_mm).abs() > 1e-4 => {
-            Some(profile.marlin.pen_up_mm)
-        }
-        MachineType::KAt if profile.kat.kind == Some(MarlinType::Stepper) && (profile.kat.pen_down_mm - profile.kat.pen_up_mm).abs() > 1e-4 => {
-            Some(profile.kat.pen_up_mm)
-        }
-        _ => None,
-    };
-    let mut s_up_ref: Option<f32> = if profile.machine.kind.unwrap_or(MachineType::Grbl) == MachineType::Grbl
-        && profile.grbl.kind == Some(GrblType::ServoBachin)
-        && profile.grbl.pen_up_pos != profile.grbl.pen_down_pos
-    {
-        Some(profile.grbl.pen_up_pos as f32)
-    } else {
-        None
-    };
-
-    let has_m5 = full_gcode.lines().any(|ln| {
-        let stripped = bh_serial::gcode_line::strip_comments(ln);
-        let clean = stripped.trim();
-        !clean.is_empty()
-            && lex_gcode_words(&clean.to_ascii_uppercase())
-                .into_iter()
-                .any(|(ch, v)| ch == 'M' && v.round() as i32 == 5)
-    });
-    let allow_bachin_infer = !has_m5 && !matches!(profile_grbl_kind, Some(GrblType::Laser | GrblType::Servo));
-
-    let map_pt = |mx: f32, my: f32| -> (f32, f32) {
+    let map = |[x, y]: [f32; 2]| {
         if tc.is_external {
-            (mx + tc.ext_shift.0, my + tc.ext_shift.1)
+            (x + tc.ext_shift.0, y + tc.ext_shift.1)
         } else {
-            machine_pt_to_screen_mm_with_ctx(mx, my, profile, tc)
+            machine_pt_to_screen_mm_with_ctx(x, y, profile, tc)
         }
     };
-
-    let mut cur_x = 0.0f32;
-    let mut cur_y = 0.0f32;
-    let mut cur_z = 0.0f32;
-    let mut cur_e = 0.0f32;
-    let mut relative = false;
-    let mut motion_mode = 0i32;
-    let mut pen_down = false;
-    let mut saw_explicit_pen_cmd = false;
-    let mut saw_any_xy = false;
-    let mut pending_s_val: Option<f32> = None;
-    let mut laser_dwell_armed = false;
-
-    // G20 的文件是英寸
-    let mut unit = 1.0f32;
+    let mut reader = Reader::new(full_gcode, Some(profile));
     let mut line_no: u32 = 0;
     let mut segs: Vec<StreamTraceSeg> = Vec::new();
-
-    for raw_line in full_gcode.split('\n') {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+    for line in full_gcode.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
+        // Streamer::load_numbered 会跳过纯注释行再递增行号
+        if is_kat && bh_serial::gcode_line::GcodeLine::new(line, 1).text.trim().is_empty() {
             continue;
-        }
-        if is_kat {
-            // Streamer::load_numbered 会跳过纯注释行再递增行号
-            let gcl = bh_serial::gcode_line::GcodeLine::new(trimmed, 1);
-            if gcl.text.trim().is_empty() {
-                continue;
-            }
         }
         line_no += 1;
-
-        let stripped = bh_serial::gcode_line::strip_comments(trimmed);
-        let clean = stripped.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let upper = clean.to_ascii_uppercase();
-
-        if let Some(rest) = upper.strip_prefix("SP,") {
-            saw_explicit_pen_cmd = true;
-            let state_num = rest.split(',').next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(1);
-            pen_down = state_num == 0;
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix("XM,") {
-            let parts: Vec<f32> = rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-            if parts.len() >= 3 {
-                saw_any_xy = true;
-                let nx = cur_x + parts[1] / ebb_steps;
-                let ny = cur_y + parts[2] / ebb_steps;
-                let (sx0, sy0) = map_pt(cur_x, cur_y);
-                let (sx1, sy1) = map_pt(nx, ny);
-                segs.push(StreamTraceSeg {
-                    line_no,
-                    x0: sx0,
-                    y0: sy0,
-                    x1: sx1,
-                    y1: sy1,
-                    is_travel: !pen_down,
-                    is_arc: false,
-                });
-                cur_x = nx;
-                cur_y = ny;
+        let mut add = |(x0, y0): (f32, f32), (x1, y1): (f32, f32), is_travel, is_arc| segs.push(StreamTraceSeg { line_no, x0, y0, x1, y1, is_travel, is_arc });
+        match reader.line(line) {
+            Some(Step::Dot(at)) => {
+                let (x, y) = map(at);
+                add((x, y), (x + 0.15, y), false, false);
             }
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix("SM,") {
-            let parts: Vec<f32> = rest.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-            if parts.len() >= 3 {
-                saw_any_xy = true;
-                let dx = (parts[1] + parts[2]) * 0.5 / ebb_steps;
-                let dy = (parts[1] - parts[2]) * 0.5 / ebb_steps;
-                let nx = cur_x + dx;
-                let ny = cur_y + dy;
-                let (sx0, sy0) = map_pt(cur_x, cur_y);
-                let (sx1, sy1) = map_pt(nx, ny);
-                segs.push(StreamTraceSeg {
-                    line_no,
-                    x0: sx0,
-                    y0: sy0,
-                    x1: sx1,
-                    y1: sy1,
-                    is_travel: !pen_down,
-                    is_arc: false,
-                });
-                cur_x = nx;
-                cur_y = ny;
-            }
-            continue;
-        }
-
-        let words = lex_gcode_words(&upper);
-        if words.is_empty() {
-            continue;
-        }
-        let mut x_word = None;
-        let mut y_word = None;
-        let mut z_word = None;
-        let mut e_word = None;
-        let mut i_word = 0.0f32;
-        let mut j_word = 0.0f32;
-        let mut r_word = None;
-        let mut s_word = None;
-        let mut m_codes = Vec::new();
-        let mut has_g4 = false;
-        let mut has_g92 = false;
-        let mut has_non_motion_g = false;
-
-        for &(letter, val) in &words {
-            match letter {
-                'G' if val.fract() != 0.0 => {}
-                'G' => match val.round() as i32 {
-                    g @ 0..=3 => motion_mode = g,
-                    4 => has_g4 = true,
-                    10 | 28 | 53 => has_non_motion_g = true,
-                    20 => unit = 25.4,
-                    21 => unit = 1.0,
-                    90 => relative = false,
-                    91 => relative = true,
-                    92 => has_g92 = true,
-                    _ => {}
-                },
-                'M' => m_codes.push(val.round() as i32),
-                'X' => x_word = Some(val),
-                'Y' => y_word = Some(val),
-                'Z' => z_word = Some(val),
-                'E' => e_word = Some(val),
-                'I' => i_word = val,
-                'J' => j_word = val,
-                'R' => r_word = Some(val),
-                'S' => s_word = Some(val),
-                _ => {}
-            }
-        }
-
-        if unit != 1.0 {
-            // G20：文件里的长度是英寸
-            for w in [&mut x_word, &mut y_word, &mut z_word, &mut e_word, &mut r_word].into_iter().flatten() {
-                *w *= unit;
-            }
-            i_word *= unit;
-            j_word *= unit;
-        }
-        if has_g92 {
-            if let Some(x) = x_word {
-                cur_x = x;
-            }
-            if let Some(y) = y_word {
-                cur_y = y;
-            }
-            if let Some(z) = z_word {
-                cur_z = z;
-            }
-            if let Some(e) = e_word {
-                cur_e = e;
-            }
-            continue;
-        }
-        if has_non_motion_g {
-            continue;
-        }
-        if has_g4 {
-            if laser_dwell_armed {
-                let (sx0, sy0) = map_pt(cur_x, cur_y);
-                segs.push(StreamTraceSeg {
-                    line_no,
-                    x0: sx0,
-                    y0: sy0,
-                    x1: sx0 + 0.15,
-                    y1: sy0,
-                    is_travel: false,
-                    is_arc: false,
-                });
-                laser_dwell_armed = false;
-                pending_s_val = None;
-            }
-            continue;
-        }
-
-        let eval_spindle_pen = |s: f32, s_up: Option<f32>| -> bool {
-            if let Some(up) = s_up {
-                (s - up).abs() > 0.5
-            } else {
-                s > 0.0
-            }
-        };
-
-        let mut dynamic_laser_m4 = false;
-        for &m in &m_codes {
-            match m {
-                3 | 4 => {
-                    saw_explicit_pen_cmd = true;
-                    let s = s_word.unwrap_or(1000.0);
-                    pen_down = eval_spindle_pen(s, s_up_ref);
-                    if m == 4 {
-                        dynamic_laser_m4 = true;
-                    }
-                    if pen_down {
-                        if allow_bachin_infer && m == 3 && s_word.is_some() && s > 0.0 && s <= 255.0 {
-                            pending_s_val = Some(s);
-                        } else {
-                            pending_s_val = None;
-                        }
-                        laser_dwell_armed = !dynamic_laser_m4 && x_word.is_none() && y_word.is_none();
-                    } else {
-                        pending_s_val = None;
-                        laser_dwell_armed = false;
-                    }
-                }
-                5 | 107 => {
-                    saw_explicit_pen_cmd = true;
-                    pen_down = false;
-                    pending_s_val = None;
-                    laser_dwell_armed = false;
-                }
-                106 => {
-                    saw_explicit_pen_cmd = true;
-                    pen_down = s_word.unwrap_or(255.0) > 0.0;
-                }
-                280 => {
-                    saw_explicit_pen_cmd = true;
-                    if let Some(s) = s_word {
-                        let up_pos = match profile.machine.kind.unwrap_or(MachineType::Grbl) {
-                            MachineType::Marlin => Some(profile.marlin.pen_up_pos as f32),
-                            MachineType::KAt => Some(profile.kat.pen_up_pos as f32),
-                            _ => None,
-                        };
-                        pen_down = match up_pos {
-                            Some(up) => (s - up).abs() > 0.5,
-                            None => s < 35.0,
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if x_word.is_none() && y_word.is_none() && z_word.is_none() && e_word.is_none() {
-            if m_codes.is_empty() {
-                if let Some(s) = s_word {
-                    saw_explicit_pen_cmd = true;
-                    pen_down = eval_spindle_pen(s, s_up_ref);
-                    pending_s_val = None;
-                    laser_dwell_armed = pen_down;
+            Some(Step::Go { from, to, draw, arc, .. }) => {
+                let mut was = map(from);
+                for p in arc.iter().flat_map(|a| a.inner(0.8, 72)).chain([to]) {
+                    let now = map(p);
+                    add(was, now, !draw, arc.is_some());
+                    was = now;
                 }
             }
-            continue;
+            Some(Step::Break) | None => {}
         }
-
-        if let Some(zv) = z_word {
-            saw_explicit_pen_cmd = true;
-            cur_z = if relative { cur_z + zv } else { zv };
-            let z = cur_z;
-            if x_word.is_none() && y_word.is_none() {
-                if motion_mode == 0 || (!saw_any_xy && z_up_ref.is_none() && z > 0.0) {
-                    z_up_ref = Some(z);
-                    pen_down = false;
-                } else if let Some(z_up) = z_up_ref {
-                    pen_down = (z - z_up).abs() > 0.02;
-                } else {
-                    pen_down = if z < 0.0 { true } else { z > 0.05 && motion_mode == 1 };
-                }
-            } else if let Some(z_up) = z_up_ref {
-                pen_down = (z - z_up).abs() > 0.02;
-            } else {
-                pen_down = if z < 0.0 { true } else { z > 0.05 && motion_mode == 1 };
-            }
-        } else if x_word.is_none() && y_word.is_none() {
-            if let Some(ev) = e_word {
-                saw_explicit_pen_cmd = true;
-                cur_e = if relative { cur_e + ev } else { ev };
-                let e = cur_e;
-                if motion_mode == 0 || (!saw_any_xy && z_up_ref.is_none() && e > 0.0) {
-                    z_up_ref = Some(e);
-                    pen_down = false;
-                } else if let Some(e_up) = z_up_ref {
-                    pen_down = (e - e_up).abs() > 0.02;
-                } else {
-                    pen_down = e > 0.05 && motion_mode == 1;
-                }
-            }
-            continue;
-        }
-
-        if x_word.is_none() && y_word.is_none() {
-            continue;
-        }
-
-        if motion_mode == 0 && pen_down {
-            if let Some(sv) = pending_s_val.take() {
-                if s_up_ref.is_none() {
-                    s_up_ref = Some(sv);
-                    pen_down = false;
-                }
-            }
-        }
-        laser_dwell_armed = false;
-        saw_any_xy = true;
-
-        let nx = match x_word {
-            Some(v) => if relative { cur_x + v } else { v },
-            None => cur_x,
-        };
-        let ny = match y_word {
-            Some(v) => if relative { cur_y + v } else { v },
-            None => cur_y,
-        };
-        if let Some(s) = s_word {
-            if m_codes.is_empty() {
-                saw_explicit_pen_cmd = true;
-                pen_down = eval_spindle_pen(s, s_up_ref);
-            }
-        }
-
-        let drawing = motion_mode >= 1 && (pen_down || !saw_explicit_pen_cmd);
-        let is_travel = !drawing;
-        if let Some(r) = r_word.filter(|_| motion_mode >= 2 && i_word == 0.0 && j_word == 0.0) {
-            (i_word, j_word) = crate::arc_center(nx - cur_x, ny - cur_y, r, motion_mode == 2);
-        }
-        if (motion_mode == 2 || motion_mode == 3) && (i_word != 0.0 || j_word != 0.0) && drawing {
-            let cx = cur_x + i_word;
-            let cy = cur_y + j_word;
-            let r = (cur_x - cx).hypot(cur_y - cy);
-            if r > 1e-4 {
-                let a0 = (cur_y - cy).atan2(cur_x - cx);
-                let sweep = if (nx - cur_x).hypot(ny - cur_y) <= 1e-4 {
-                    if motion_mode == 2 {
-                        -std::f32::consts::TAU
-                    } else {
-                        std::f32::consts::TAU
-                    }
-                } else {
-                    let a1 = (ny - cy).atan2(nx - cx);
-                    let mut sw = a1 - a0;
-                    if motion_mode == 2 {
-                        if sw >= -1e-5 {
-                            sw -= std::f32::consts::TAU;
-                        }
-                    } else if sw <= 1e-5 {
-                        sw += std::f32::consts::TAU;
-                    }
-                    sw
-                };
-                let steps = ((sweep.abs() * r / 0.8).ceil() as usize).clamp(6, 72);
-                let mut px = cur_x;
-                let mut py = cur_y;
-                for s in 1..=steps {
-                    let (qx, qy) = if s == steps {
-                        (nx, ny)
-                    } else {
-                        let ang = a0 + sweep * (s as f32 / steps as f32);
-                        (cx + r * ang.cos(), cy + r * ang.sin())
-                    };
-                    let (sx0, sy0) = map_pt(px, py);
-                    let (sx1, sy1) = map_pt(qx, qy);
-                    segs.push(StreamTraceSeg {
-                        line_no,
-                        x0: sx0,
-                        y0: sy0,
-                        x1: sx1,
-                        y1: sy1,
-                        is_travel: false,
-                        is_arc: true,
-                    });
-                    px = qx;
-                    py = qy;
-                }
-            } else {
-                let (sx0, sy0) = map_pt(cur_x, cur_y);
-                let (sx1, sy1) = map_pt(nx, ny);
-                segs.push(StreamTraceSeg {
-                    line_no,
-                    x0: sx0,
-                    y0: sy0,
-                    x1: sx1,
-                    y1: sy1,
-                    is_travel,
-                    is_arc: true,
-                });
-            }
-        } else {
-            let (sx0, sy0) = map_pt(cur_x, cur_y);
-            let (sx1, sy1) = map_pt(nx, ny);
-            segs.push(StreamTraceSeg {
-                line_no,
-                x0: sx0,
-                y0: sy0,
-                x1: sx1,
-                y1: sy1,
-                is_travel,
-                is_arc: false,
-            });
-        }
-
-        cur_x = nx;
-        cur_y = ny;
     }
-
     segs
 }
 
@@ -995,7 +587,7 @@ mod tests {
         let mut p = bh_gcode::Path::new();
         p.move_to(50.0 * 0.039_370_08 * 96.0, 80.0 * 0.039_370_08 * 96.0);
         p.line_to(120.0 * 0.039_370_08 * 96.0, 140.0 * 0.039_370_08 * 96.0);
-        let mach = c.to_machine(vec![p]);
+        let mach = c.to_machine(vec![p], false);
         let tc_land = StreamTraceContext {
             page_w_mm: pw_mm,
             page_h_mm: ph_mm,
@@ -1018,7 +610,7 @@ mod tests {
             let mut p2 = bh_gcode::Path::new();
             p2.move_to(50.0 * 0.039_370_08 * 96.0, 80.0 * 0.039_370_08 * 96.0);
             p2.line_to(120.0 * 0.039_370_08 * 96.0, 140.0 * 0.039_370_08 * 96.0);
-            let mach2 = c2.to_machine_mm(210.0, 297.0, vec![p2]);
+            let mach2 = c2.to_machine_mm(210.0, 297.0, vec![p2], false);
             let tc_rot = StreamTraceContext {
                 page_w_mm: 210.0,
                 page_h_mm: 297.0,
@@ -1048,7 +640,7 @@ mod tests {
             let mut p3 = bh_gcode::Path::new();
             p3.move_to(px(50.0), px(80.0));
             p3.line_to(px(120.0), px(140.0));
-            let mach3 = c3.to_machine(vec![p3]);
+            let mach3 = c3.to_machine(vec![p3], false);
             let tc_off = StreamTraceContext {
                 page_w_mm: 210.0,
                 page_h_mm: 297.0,
@@ -1071,13 +663,13 @@ mod tests {
             let mut p4 = bh_gcode::Path::new();
             p4.move_to(px(20.0), px(30.0));
             p4.line_to(px(25.0), px(30.0));
-            let mach4 = c4.to_machine(vec![p4]);
+            let mach4 = c4.to_machine(vec![p4], false);
             let mut c0 = bh_layout::Canvas::a4(prof.axes.clone());
             c0.origin_offset = [0.0, 0.0];
             let mut p0 = bh_gcode::Path::new();
             p0.move_to(0.0, 0.0);
             p0.line_to(px(5.0), 0.0);
-            let mach0 = c0.to_machine(vec![p0]);
+            let mach0 = c0.to_machine(vec![p0], false);
             for k in 0..4 {
                 assert!((mach4[0].coords[k] - mach0[0].coords[k]).abs() < 0.05, "原点挪到 (20,30) 后该点应等同未偏移时的纸面原点");
             }

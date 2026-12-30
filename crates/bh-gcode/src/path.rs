@@ -140,7 +140,7 @@ impl Path {
 
     /// 用同样的来源开一条空路径（逐点重建时用）。
     pub fn like(&self) -> Path {
-        Path { src: self.src, ..Path::default() }
+        Path { src: self.src, coords: Vec::with_capacity(self.coords.len()), types: Vec::with_capacity(self.types.len()), ..Path::default() }
     }
 
     /// 遍历点：(类型, x, y)。

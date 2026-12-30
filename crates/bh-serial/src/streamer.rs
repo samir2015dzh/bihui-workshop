@@ -88,6 +88,7 @@ pub struct Streamer {
     rate_base: i32,
     warm: bool,
     cost_prefix: Vec<f64>,
+    /// 估算的一秒实际用了多少毫秒；还没量出来是 0。
     last_rate: f64,
     /// 算 `cost_prefix` 时用的固件种类，写到一半改写了还要再算。
     marlin_family: bool,
@@ -375,45 +376,45 @@ impl Streamer {
             if ln <= 0 || ln > self.last_line {
                 continue;
             }
-            let s: Vec<char> = p.text.to_uppercase().chars().collect();
+            // 按字节扫，不分配：一页几万行，开始写之前要整个扫完
+            let s = p.text.as_bytes();
             let mut t = LINE_OVERHEAD;
             let mut dwell = false;
             let (mut nx, mut ny, mut nz) = (x, y, z);
             let (mut pv, mut sv) = (f64::NAN, f64::NAN);
             let mut i = 0;
             while i < s.len() {
-                let k = s[i];
+                let k = s[i].to_ascii_uppercase();
                 if !k.is_ascii_uppercase() {
                     i += 1;
                     continue;
                 }
                 let mut j = i + 1;
                 while j < s.len()
-                    && (s[j].is_ascii_digit() || s[j] == '.' || s[j] == '-' || (s[j] == ' ' && j == i + 1))
+                    && (s[j].is_ascii_digit() || s[j] == b'.' || s[j] == b'-' || (s[j] == b' ' && j == i + 1))
                 {
                     j += 1;
                 }
-                let num: String = s[i + 1..j].iter().collect();
-                let Ok(v) = num.trim().parse::<f64>() else {
+                let Ok(v) = std::str::from_utf8(&s[i + 1..j]).unwrap_or("").trim().parse::<f64>() else {
                     i += 1;
                     continue;
                 };
                 match k {
-                    'G' => {
+                    b'G' => {
                         if v == 4.0 {
                             dwell = true;
                         }
                     }
-                    'F' => {
+                    b'F' => {
                         if v > 0.0 {
                             feed = v;
                         }
                     }
-                    'X' => nx = v,
-                    'Y' => ny = v,
-                    'Z' => nz = v,
-                    'P' => pv = v,
-                    'S' => sv = v,
+                    b'X' => nx = v,
+                    b'Y' => ny = v,
+                    b'Z' => nz = v,
+                    b'P' => pv = v,
+                    b'S' => sv = v,
                     _ => {}
                 }
                 i = j; // i = j - 1，再 i++
@@ -768,7 +769,7 @@ impl Streamer {
         let hi = (self.done_line.max(0) as usize + self.in_flight.len() + 1).min(n);
         let lo = (self.done_line.max(0) as usize).saturating_sub(20).min(hi);
         let slow = self.cost_prefix[lo..=hi].windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
-        Some((self.last_send_ms.max(self.last_ok_ms), (slow * self.last_rate.max(1.0) * 1000.0) as i64))
+        Some((self.last_send_ms.max(self.last_ok_ms), (slow * self.last_rate.max(1000.0)) as i64))
     }
 
     /// 定时器：剩余预计时间 > 0、距上次发送超过它的 2 倍、
@@ -842,5 +843,22 @@ mod round3_tests {
         let mut s = Streamer::new(true, true);
         s.toggle_pause(&mut ctrl, &mut port, 100);
         assert!(!s.is_paused());
+    }
+
+    /// 量出速度以后（1 估算秒约 1000 毫秒），一行要走多久还是按毫秒算：以前又乘了一千，丢了应答要等几十分钟才提醒。
+    #[test]
+    fn slowest_line_is_in_milliseconds_once_the_rate_is_known() {
+        let ctrl = Controller::new(Dialect::Marlin, AppSettings::default(), Dialect::Marlin.default_firmware());
+        let mut s = Streamer::new(true, true);
+        s.load_lines(&ctrl, &["G1 X100 F1000", "g1 x0"]);
+        s.last_line = 2;
+        s.build_cost();
+        s.in_flight.push_back(s.lines()[0].clone());
+        let slow = s.waiting().unwrap().1;
+        assert!((6000..6500).contains(&slow), "100 毫米按每分钟 1000 走约 6 秒：{slow}");
+        s.last_rate = 1000.0;
+        assert_eq!(s.waiting().unwrap().1, slow);
+        s.last_rate = 2000.0;
+        assert!((s.waiting().unwrap().1 - 2 * slow).abs() <= 1);
     }
 }

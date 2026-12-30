@@ -5,7 +5,7 @@
 //! - [`JavaRandom`]：`java.util.Random`（48 位线性同余），`Math.random()` 背后的那个。只有文字框没有
 //!   出现比例（`fontChance == null`）时选字体才用。
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct XorShift {
     a: i64,
     b: i64,
@@ -89,7 +89,7 @@ impl XorShift {
 }
 
 /// `java.util.Random`。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JavaRandom {
     seed: i64,
 }
@@ -116,7 +116,7 @@ impl JavaRandom {
 }
 
 /// 排版时用的两个随机源。对照集里每个用例开始前都把两者设成同一个种子。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rngs {
     pub jb: XorShift,
     pub math: JavaRandom,

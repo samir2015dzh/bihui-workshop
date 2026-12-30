@@ -337,9 +337,6 @@ impl Dialog for New {
                         if !me.clone().load(0).await {
                             *me.path.borrow_mut() = old;
                         }
-                        if !crate::dlg::is_open(&*me) {
-                            return;
-                        }
                         if crate::dlg::paint_ok(&*me) {
                             me.paint();
                         }

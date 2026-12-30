@@ -98,10 +98,6 @@ pub fn load_text_checked(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Resu
     Ok((Placed { x: el.x as f32, y: el.y as f32, rotation, paths }, truncated))
 }
 
-fn placed(el: &Element, paths: Vec<Path>) -> Placed {
-    placed_with(el, paths)
-}
-
 fn placed_with(el: &Element, paths: Vec<Path>) -> Placed {
     Placed { x: el.x as f32, y: el.y as f32, rotation: 0.0_f32 + el.rotation.unwrap_or(0.0) as f32, paths }
 }
@@ -126,7 +122,7 @@ pub fn load_vector(ctx: &Ctx, el: &Element) -> Placed {
         p.src = Src::new(SrcKind::Graphic, paths.len());
         paths.push(p);
     }
-    placed(el, paths)
+    placed_with(el, paths)
 }
 
 /// 流程图（）：默认输出 `Diagram.toPaths()` 节点外框与连线；若设置了 `writeText: true` 则一并输出框内文字、双格右栏、公式与箭头刀路。
@@ -154,7 +150,7 @@ pub fn load_flow(ctx: &mut Ctx, el: &Element) -> Placed {
         p.src = Src::new(kind, if kind == SrcKind::Graphic { paths.len() } else { ch as usize });
         paths.push(p);
     }
-    placed(el, paths)
+    placed_with(el, paths)
 }
 
 /// 公式：`bh-formula` 排出的毫米折线，转 float 再换像素。字号不合法按 8mm；
@@ -179,14 +175,14 @@ pub fn load_formula(ctx: &mut Ctx, el: &Element) -> Placed {
             paths.push(p);
         }
     }
-    placed(el, paths)
+    placed_with(el, paths)
 }
 
 /// 表格页画布的设置（和角度 `g`）。
 #[derive(Debug, Clone)]
 pub struct Canvas {
-    /// 纸张原始宽高（厘米，未按横竖向互换，与模板 JSON 的 `width`/`height` 及 一致；
-    /// `landscape == true` 时会在 `to_machine` / `to_machine_ebb` 内互换为 `(height_cm, width_cm)`）。
+    /// 纸张原始宽高（厘米，未按横竖向互换，与模板 JSON 的 `width`/`height` 一致；
+    /// `landscape == true` 时会在 `to_machine` 内互换为 `(height_cm, width_cm)`）。
     pub width_cm: f32,
     pub height_cm: f32,
     /// 横向。
@@ -209,42 +205,17 @@ impl Canvas {
         v * 0.039_370_08_f32 * self.dpi.max(1) as f32
     }
 
-    /// 表格页画布：`pw`、`ph` 按 方向宽高（厘米 × 10）取整到像素，`landscape` 传给 `coordinate.a`。
-    pub fn to_machine(&self, list: Vec<Path>) -> Vec<Path> {
-        let (w_cm, h_cm) = if self.landscape {
-            (self.height_cm, self.width_cm)
-        } else {
-            (self.width_cm, self.height_cm)
-        };
-        let pw = (self.mm2px(w_cm * 10.0)) as i32 as f32;
-        let ph = (self.mm2px(h_cm * 10.0)) as i32 as f32;
-        self.to_machine_raw(pw, ph, self.landscape, false, list)
+    /// 表格页画布：宽高（厘米 × 10）按横竖向取整到像素。
+    /// `ebb`：用 EBB 机器的轴映射。
+    pub fn to_machine(&self, list: Vec<Path>, ebb: bool) -> Vec<Path> {
+        let (w, h) = if self.landscape { (self.height_cm, self.width_cm) } else { (self.width_cm, self.height_cm) };
+        let px = |cm: f32| self.mm2px(cm * 10.0) as i32 as f32;
+        self.to_machine_raw(px(w), px(h), self.landscape, ebb, list)
     }
 
-    /// 通用画布（，用于笔记页、文字页、格子页）：像素宽高保留 `f32` 不取整，方向恒为 0。
-    pub fn to_machine_mm(&self, width_mm: f32, height_mm: f32, list: Vec<Path>) -> Vec<Path> {
-        let pw = self.mm2px(width_mm);
-        let ph = self.mm2px(height_mm);
-        self.to_machine_raw(pw, ph, false, false, list)
-    }
-
-    /// 通用画布在 EBB 机器下的坐标变换（保留浮点像素宽高，纵向 `landscape = false`，走 EBB 轴映射）。
-    pub fn to_machine_mm_ebb(&self, width_mm: f32, height_mm: f32, list: Vec<Path>) -> Vec<Path> {
-        let pw = self.mm2px(width_mm);
-        let ph = self.mm2px(height_mm);
-        self.to_machine_raw(pw, ph, false, true, list)
-    }
-
-    /// EBB 机器下的画布坐标变换（对应 `coordinate.a` 在 `MachineType.Ebb` 分支的行为）。
-    pub fn to_machine_ebb(&self, list: Vec<Path>) -> Vec<Path> {
-        let (w_cm, h_cm) = if self.landscape {
-            (self.height_cm, self.width_cm)
-        } else {
-            (self.width_cm, self.height_cm)
-        };
-        let pw = (self.mm2px(w_cm * 10.0)) as i32 as f32;
-        let ph = (self.mm2px(h_cm * 10.0)) as i32 as f32;
-        self.to_machine_raw(pw, ph, self.landscape, true, list)
+    /// 通用画布（用于笔记页、文字页、格子页）：像素宽高保留 `f32` 不取整，方向恒为 0。
+    pub fn to_machine_mm(&self, width_mm: f32, height_mm: f32, list: Vec<Path>, ebb: bool) -> Vec<Path> {
+        self.to_machine_raw(self.mm2px(width_mm), self.mm2px(height_mm), false, ebb, list)
     }
 
     fn to_machine_raw(&self, pw: f32, ph: f32, landscape: bool, ebb: bool, mut list: Vec<Path>) -> Vec<Path> {
@@ -378,22 +349,11 @@ pub fn page_paths(
     canvas: &Canvas,
     d: &DefaultConfig,
 ) -> Result<Vec<Path>, Error> {
-    page_paths_inner(items, fonts, rng, fs, canvas, d, false)
+    page_paths_for(items, fonts, rng, fs, canvas, d, false)
 }
 
-/// EBB 机器下的整页路径（走 `Canvas::to_machine_ebb`）。
-pub fn page_paths_ebb(
-    items: &[Element],
-    fonts: &mut FontLib,
-    rng: &mut Rngs,
-    fs: &FontsSetData,
-    canvas: &Canvas,
-    d: &DefaultConfig,
-) -> Result<Vec<Path>, Error> {
-    page_paths_inner(items, fonts, rng, fs, canvas, d, true)
-}
-
-fn page_paths_inner(
+/// 同 [`page_paths`]，`ebb` 见 [`Canvas::to_machine`]。
+pub fn page_paths_for(
     items: &[Element],
     fonts: &mut FontLib,
     rng: &mut Rngs,
@@ -404,22 +364,78 @@ fn page_paths_inner(
 ) -> Result<Vec<Path>, Error> {
     let mut ctx = Ctx { fonts, rng, fs, dpi: canvas.dpi };
     // 载入顺序 = 排版顺序 = 随机数消耗顺序
-    let mut placed = Vec::with_capacity(items.len());
-    for el in items {
-        match el.kind() {
-            ElementKind::Text => placed.push(load_text(&mut ctx, el, d)?),
-            ElementKind::Vector => placed.push(load_vector(&ctx, el)),
-            ElementKind::Flow => placed.push(load_flow(&mut ctx, el)),
-            ElementKind::Formula => placed.push(load_formula(&mut ctx, el)),
-            ElementKind::Sheet => {
-                let paths = crate::sheet::load_sheet(&mut ctx, el, d)?;
-                placed.push(placed_with(el, paths));
-            }
-            other => return Err(Error::Unsupported(format!("{other:?}"))),
-        }
-    }
-    let worlds = placed.iter().map(|p| (p.y, p.world_paths())).collect();
+    let worlds = items.iter().map(|el| load(&mut ctx, el, d).map(|(p, _)| (p.y, p.world_paths()))).collect::<Result<_, _>>()?;
     Ok(assemble(worlds, canvas, ebb))
+}
+
+/// 排好一个元素，不管是哪种。第二项：文字框装不下、有字没排出来。
+pub fn load(ctx: &mut Ctx, el: &Element, d: &DefaultConfig) -> Result<(Placed, bool), Error> {
+    Ok((
+        match el.kind() {
+            ElementKind::Text => return load_text_checked(ctx, el, d),
+            ElementKind::Vector => load_vector(ctx, el),
+            ElementKind::Flow => load_flow(ctx, el),
+            ElementKind::Formula => load_formula(ctx, el),
+            ElementKind::Sheet => placed_with(el, crate::sheet::load_sheet(ctx, el, d)?),
+            other => return Err(Error::Unsupported(format!("{other:?}"))),
+        },
+        false,
+    ))
+}
+
+/// 上次排好的一页：没改过的元素直接拿来用。
+#[derive(Default)]
+pub(crate) struct LaidPage {
+    /// 除了元素自己，排出来什么样还看这些：变了一样就全部重排。
+    by: Option<(FontsSetData, DefaultConfig, i32)>,
+    items: Vec<Laid>,
+}
+
+struct Laid {
+    el: Element,
+    /// 排之前、排之后的随机数：起点一样，抖动才一样；用现成的也要把它推到同一个位置。
+    rng: [Rngs; 2],
+    paths: Vec<Path>,
+    truncated: bool,
+}
+
+/// 两个元素排出来的字是不是一样：位置、角度、名字、锁定、分组都不影响。
+fn same_look(a: &Element, b: &Element) -> bool {
+    let keys = |e: &Element| e.extra.keys().filter(|k| *k != "locked" && *k != "group").count();
+    a.kind_name == b.kind_name && a.page_info == b.page_info && keys(a) == keys(b) && a.extra.iter().all(|(k, v)| k == "locked" || k == "group" || b.extra.get(k) == Some(v))
+}
+
+/// 依次排好一页的元素，每个交给 `each`（整页坐标的路径、文字框是不是装不下）。和逐个 [`load`] 结果完全一样，只是没改过的不重排：
+/// 拖一下、改一个框，其余几十个框和大表格都不用再排。
+pub fn load_page(ctx: &mut Ctx, items: &[Element], d: &DefaultConfig, mut each: impl FnMut(&Element, Result<(Vec<Path>, bool), Error>)) {
+    let mut old = std::mem::take(&mut ctx.fonts.laid);
+    if !old.by.as_ref().is_some_and(|(f, c, dpi)| f == ctx.fs && c == d && *dpi == ctx.dpi) {
+        old = LaidPage { by: Some((ctx.fs.clone(), d.clone(), ctx.dpi)), items: Vec::new() };
+    }
+    let mut had: Vec<Option<Laid>> = old.items.drain(..).map(Some).collect();
+    for el in items {
+        let hit = had.iter_mut().find(|l| l.as_ref().is_some_and(|l| l.rng[0] == *ctx.rng && same_look(&l.el, el))).and_then(Option::take);
+        let laid = match hit {
+            Some(l) => {
+                *ctx.rng = l.rng[1].clone();
+                l
+            }
+            None => {
+                let before = ctx.rng.clone();
+                match load(ctx, el, d) {
+                    Ok((p, truncated)) => Laid { el: el.clone(), rng: [before, ctx.rng.clone()], paths: p.paths, truncated },
+                    Err(e) => {
+                        each(el, Err(e));
+                        continue;
+                    }
+                }
+            }
+        };
+        let p = placed_with(el, laid.paths);
+        each(el, Ok((p.world_paths(), laid.truncated)));
+        old.items.push(Laid { paths: p.paths, ..laid });
+    }
+    ctx.fonts.laid = old;
 }
 
 /// 已经排好的元素（y 和整页坐标的路径，按元素先后）拼成整页的机器路径。
@@ -432,12 +448,8 @@ pub fn assemble(mut placed: Vec<(f32, Vec<Path>)>, canvas: &Canvas, ebb: bool) -
     }
     // 合法全序稳定排序（避免 `((a.y - b.y) as i32)` 违反传递性在 Rust 1.81+ driftsort 下触发 Panic）
     placed.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let all = placed.into_iter().flat_map(|p| p.1).collect();
-    if ebb {
-        canvas.to_machine_ebb(all)
-    } else {
-        canvas.to_machine(all)
-    }
+    let all: Vec<Path> = placed.into_iter().flat_map(|p| p.1).collect();
+    crate::par_parts(&all, |part| canvas.to_machine(part.to_vec(), ebb))
 }
 
 #[cfg(test)]

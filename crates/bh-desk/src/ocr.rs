@@ -196,6 +196,8 @@ pub fn key_hint(state: &SharedState) -> Result<Option<String>, String> {
 
 /// 同意把图片发到当前的服务地址。
 pub fn consent(state: &SharedState) -> Result<(), String> {
+    // 一时读不出来时 `settings` 给的是默认值，不能拿它写回去
+    common::get(state, common::OCR)?;
     let mut s = settings(state);
     s.consented = s.cloud.base_url.trim().to_string();
     set_settings(state, &s)

@@ -30,7 +30,7 @@ pub fn group_of(el: &Element) -> Option<i64> {
     el.extra.get(GROUP).and_then(Value::as_i64)
 }
 
-fn locked(el: &Element) -> bool {
+pub fn locked(el: &Element) -> bool {
     el.extra.get("locked").and_then(Value::as_bool).unwrap_or(false)
 }
 

@@ -310,7 +310,7 @@ proptest! {
             let mut ctx = Ctx { fonts: &mut fonts, rng: &mut rng, fs: &fs, dpi: 96 };
             layout_grid_all_with_row_offsets(&mut ctx, &prepared, &tpl, &line_off, &custom_map, &d)
         };
-        for pg_paths in gpages.all_machine_paths(&tpl, &canvas) {
+        for pg_paths in gpages.all_machine_paths_for(&tpl, &canvas, false) {
             for p in pg_paths {
                 for &v in &p.coords {
                     prop_assert!(v.is_finite());

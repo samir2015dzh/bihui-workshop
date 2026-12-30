@@ -77,19 +77,6 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn is_container(&self, i: usize) -> bool {
-        matches!(
-            self.nodes[i].kind,
-            Kind::Svg { .. }
-                | Kind::Group
-                | Kind::Defs
-                | Kind::Use { .. }
-                | Kind::Symbol { .. }
-                | Kind::Text
-                | Kind::Other { container: true }
-        )
-    }
-
     /// 按 id 找元素（根本身，或深度优先先序第一个）。
     ///
     /// 节点是按文档顺序（也就是深度优先先序）压进 `nodes` 的，所以「先序第一个」就是下标最小的那个；

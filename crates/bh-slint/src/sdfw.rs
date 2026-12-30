@@ -672,9 +672,6 @@ impl Dialog for Fw {
     }
 
     fn grid(self: Rc<Self>) {
-        if !crate::dlg::is_open(&*self) {
-            return;
-        }
         if crate::dlg::paint_ok(&*self) {
             self.paint();
         }

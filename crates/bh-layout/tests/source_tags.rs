@@ -1,11 +1,11 @@
-//! 路径来源：一页混排内容，每条路径、每行 G-code 都能查回是哪个元素、哪个字。
+//! 路径来源：一页混排内容，每条路径都能查回是哪个元素、哪个字。
 
 use std::path::PathBuf;
 
 use bh_config::model::{AxesData, FontsSetData};
 use bh_config::template::Element;
 use bh_config::DefaultConfig;
-use bh_gcode::{generate, generate_tagged, Dialect, GenSettings, Options, SrcKind};
+use bh_gcode::SrcKind;
 use bh_layout::{page_paths, Canvas, FontLib, Rngs};
 use serde_json::json;
 
@@ -14,7 +14,7 @@ fn repo() -> PathBuf {
 }
 
 #[test]
-fn every_gcode_line_knows_its_element_and_char() {
+fn every_path_knows_its_element_and_char() {
     let dir = repo().join("app/gcodeFonts");
     if !dir.is_dir() {
         eprintln!("跳过：没有 {}", dir.display());
@@ -42,27 +42,6 @@ fn every_gcode_line_knows_its_element_and_char() {
     let cells: Vec<u32> = paths.iter().filter(|p| p.src.el == 0 && p.src.kind == SrcKind::Text).map(|p| p.src.cell).collect();
     assert_eq!(cells, [0, 1]);
     assert_eq!(paths.last().unwrap().src.kind, SrcKind::Border);
-
-    let gs = GenSettings {
-        feed_rate: 1500, jog_speed: 3000, tool_on_delay: 0.1, tool_off_delay: 0.1, rotate: 0.0, offset_x: 0.0, offset_y: 0.0,
-        start_gcode: "M8;G4 P0".into(), end_gcode: "M9\nM2".into(),
-        tip: None,
-    };
-    let opt = Options { near_dst: 0.3, sort: false };
-    for dialect in [Dialect::Grbl(Default::default()), Dialect::Marlin(Default::default()), Dialect::Kat(Default::default()), Dialect::Ebb(Default::default())] {
-        let (g, tags) = generate_tagged(&paths, opt, &gs, &dialect);
-        assert_eq!(g, generate(&paths, opt, &gs, &dialect));
-        let lines: Vec<&str> = g.lines().collect();
-        assert_eq!(lines.len(), tags.len(), "{dialect:?} 行数和来源对不上");
-        for (l, t) in lines.iter().zip(&tags) {
-            if l.starts_with("G1 X") {
-                let t = t.unwrap_or_else(|| panic!("{l} 没有来源"));
-                assert!(t.src.el < 3 && t.src.kind != SrcKind::Unknown, "{l} 来源不完整：{t:?}");
-            }
-        }
-        let used: std::collections::BTreeSet<u32> = tags.iter().flatten().map(|t| t.src.el).collect();
-        assert_eq!(used.len(), 3);
-    }
 }
 
 #[test]

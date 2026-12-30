@@ -200,5 +200,11 @@ mod tests {
         pack("new", Some(json!({"ocr": {"budgetYuan": 3}})));
         assert_eq!(get(&k.state, OCR).unwrap().unwrap()["budgetYuan"], 3);
         assert!(root.join(COMMON_FILE).is_file());
+
+        // 还没用过线稿就导入老包：本机两台机器里存的预设都还在
+        let (k2, _) = two("common_first", json!({"lineart": {"presets": [["我的", {"a": 5}]]}}), json!({"lineart": {"presets": [["乙的", {"a": 6}]]}}));
+        crate::commands_ext::import_settings_zip(&k2.state, k.dir.join("old.zip").display().to_string()).unwrap();
+        let v = get(&k2.state, LINEART).unwrap().unwrap()["presets"].to_string();
+        assert!(["我的", "乙的", "猫"].iter().all(|n| v.contains(n)), "{v}");
     }
 }

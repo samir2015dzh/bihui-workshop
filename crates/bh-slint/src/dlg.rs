@@ -46,6 +46,8 @@ pub trait Dialog {
     fn dirty(&self) -> bool {
         false
     }
+    /// 要退出程序了（不会再调 [`closed`](Self::closed)）：平时关窗会顺手存的，这时存上。
+    fn leaving(self: Rc<Self>) {}
     /// 被子窗口盖着时后台算完、没画上（见 [`paint_ok`]），重新回到最上层时调一次补画。
     fn repaint(self: Rc<Self>) {}
 }
@@ -141,6 +143,11 @@ pub fn submitting<T: ?Sized>(d: &T) -> Option<Submitting> {
 pub fn is_submitting<T: ?Sized>(d: &T) -> bool {
     let k = d as *const T as *const () as usize;
     SUBMITTING.with(|s| s.borrow().contains(&k))
+}
+
+/// RGBA 像素变成界面能放的图。
+pub fn rgba(px: &[u8], w: u32, h: u32) -> slint::Image {
+    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(px, w, h))
 }
 
 /// 这个弹窗还开着没有（在哪一层都算）。后台算完再画之前先看一眼：关了就别画，免得盖掉别的窗口的画板。

@@ -102,12 +102,7 @@ pub fn java_split<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     parts
 }
 
-/// （UTF-16 码元个数）。指令都是 ASCII 时等于字节数。
-pub fn java_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-/// 可带一个 `+`/`-` 号，不许空白，越界算失败。
+/// 读整数：可带一个 `+`/`-` 号，不许空白，越界算失败。
 pub fn java_parse_int(s: &str) -> Option<i32> {
     if s.is_empty() || s.chars().any(|c| c.is_whitespace()) {
         return None;

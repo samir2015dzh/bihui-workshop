@@ -2,40 +2,69 @@
 //! 负数（含 -0.0 和舍成 0 的负数）保留负号；不分组。
 
 pub fn decimal3(v: f32) -> String {
-    if v.is_nan() {
-        return "NaN".into();
-    }
-    let neg = v.is_sign_negative();
-    if v.is_infinite() {
-        return if neg { "-∞".into() } else { "∞".into() };
-    }
-    let n = round_thousandths(v.abs());
-    format!("{}{}.{:03}", if neg { "-" } else { "" }, n / 1000, n % 1000)
+    let mut s = String::with_capacity(12);
+    push_decimal3(&mut s, v);
+    s
 }
 
-/// |v| × 1000 按 HALF_EVEN 取整，用整数做精确运算。
-fn round_thousandths(v: f32) -> u128 {
+/// [`decimal3`] 直接接在 `out` 后面写：一页几万个坐标，不为每个数另开一段内存。
+pub fn push_decimal3(out: &mut String, v: f32) {
+    if v.is_nan() {
+        return out.push_str("NaN");
+    }
+    let neg = v.is_sign_negative();
+    let a = v.abs();
+    if a >= 8_388_608.0 {
+        // 2^23 以上的单精度数都是整数
+        let sign = if neg { "-" } else { "" };
+        if a.is_infinite() {
+            out.push_str(sign);
+            out.push('∞');
+        } else {
+            out.push_str(&format!("{sign}{a:.0}.000"));
+        }
+        return;
+    }
+    let n = round_thousandths(a);
+    // 最长 `-8388608.000`
+    let mut buf = [b'0'; 12];
+    let mut i = buf.len();
+    let mut put = |c: u8| {
+        i -= 1;
+        buf[i] = c;
+    };
+    let (mut int, frac) = (n / 1000, n % 1000);
+    put(b'0' + (frac % 10) as u8);
+    put(b'0' + (frac / 10 % 10) as u8);
+    put(b'0' + (frac / 100) as u8);
+    put(b'.');
+    loop {
+        put(b'0' + (int % 10) as u8);
+        int /= 10;
+        if int == 0 {
+            break;
+        }
+    }
+    if neg {
+        put(b'-');
+    }
+    out.extend(buf[i..].iter().map(|&c| char::from(c)));
+}
+
+/// 0 ≤ v < 2^23 时 v × 1000 按 HALF_EVEN 取整，用整数做精确运算。
+fn round_thousandths(v: f32) -> u64 {
     let bits = v.to_bits();
-    let exp_bits = ((bits >> 23) & 0xff) as i32;
-    let frac = (bits & 0x7f_ffff) as u128;
-    let (mant, exp) = if exp_bits == 0 { (frac, -149) } else { (frac | 0x80_0000, exp_bits - 150) };
-    let num = mant * 1000; // < 2^34
-    if exp >= 0 {
-        // float 最大约 3.4e38，乘 1000 会超出 u128；这么大的坐标不会出现，饱和处理
-        return num.checked_shl(exp as u32).filter(|&r| r >> exp == num).unwrap_or(u128::MAX);
-    }
-    let s = (-exp) as u32;
+    let exp_bits = bits >> 23;
+    let frac = u64::from(bits & 0x7f_ffff);
+    let (mant, s) = if exp_bits == 0 { (frac, 149) } else { (frac | 0x80_0000, 150 - exp_bits) };
     if s >= 64 {
-        return 0; // num < 2^34，远小于 0.5
+        return 0; // 尾数乘 1000 不到 2^34，远小于 0.5
     }
+    let num = mant * 1000;
     let q = num >> s;
-    let r = num & ((1u128 << s) - 1);
-    let half = 1u128 << (s - 1);
-    if r > half || (r == half && q & 1 == 1) {
-        q + 1
-    } else {
-        q
-    }
+    let r = num & ((1 << s) - 1);
+    let half = 1 << (s - 1);
+    q + u64::from(r > half || (r == half && q & 1 == 1))
 }
 
 #[cfg(test)]

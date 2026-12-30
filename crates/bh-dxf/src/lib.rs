@@ -665,8 +665,9 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 self.visiting.insert(block.as_str());
-                let c_cnt = (*cols).clamp(1, 512);
-                let r_cnt = (*rows).clamp(1, 512);
+                // 总数另有上限（画满了会提醒），这里不再截成 512
+                let c_cnt = (*cols).max(1);
+                let r_cnt = (*rows).max(1);
                 // 插入点、旋转、阵列偏移都在 INSERT 的 OCS 里；230 < 0 时整个 OCS 变换外面再左乘一个
                 // X 镜像（等价于插入点 X、旋转角、阵列 X 偏移、X 缩放一起取反，原实现只翻了插入点和缩放）
                 let outer = if *ocs_flip_x { m.then(&Xf::scale(-1.0, 1.0)) } else { *m };
@@ -1376,7 +1377,9 @@ fn parse_entity_stream(slice: &[(i32, String)], off: &OffLayers, in_block: bool,
         while i < slice.len() && slice[i].0 != 0 {
             i += 1;
         }
-        let props = &slice[props_start..i];
+        // 2018 格式的多行文字后面跟着一份内嵌对象（101 开头），里面同样的组码是别的意思（11 是插入点，不是文字方向）
+        let end = slice[props_start..i].iter().position(|p| p.0 == 101).map_or(i, |n| props_start + n);
+        let props = &slice[props_start..end];
         if prop_i32(props, 67).unwrap_or(0) == 1 {
             if !in_block && !matches!(kind.as_str(), "VIEWPORT" | "VERTEX" | "SEQEND") {
                 note(skipped, IN_LAYOUT);
@@ -1714,18 +1717,13 @@ pub fn dxf_tab_paths(bytes: &[u8], opts: &Options, fonts: &FontLibrary) -> Resul
 }
 
 /// 将 `bh_svg::Path` 转为 `bh_gcode::Path`。
-pub fn svg_paths_to_gcode(paths: &[bh_svg::Path]) -> Vec<bh_gcode::Path> {
-    paths
-        .iter()
-        .map(|p| bh_gcode::Path { coords: p.xy.clone(), types: p.kinds.clone(), ..Default::default() })
-        .collect()
+pub fn svg_paths_to_gcode(paths: Vec<bh_svg::Path>) -> Vec<bh_gcode::Path> {
+    paths.into_iter().map(|p| bh_gcode::Path { coords: p.xy, types: p.kinds, ..Default::default() }).collect()
 }
 
 /// 一步到位：DXF 文件内容 → 交给 G-code 生成器的路径（毫米，已按坐标系变换）。
 pub fn dxf_to_generator_paths(bytes: &[u8], opts: &Options, axes: &Axes, fonts: &FontLibrary) -> Result<Vec<bh_gcode::Path>, Error> {
-    let paths = dxf_tab_paths(bytes, opts, fonts)?;
-    let gen = bh_svg::to_generator_paths(paths, axes);
-    Ok(svg_paths_to_gcode(&gen))
+    Ok(svg_paths_to_gcode(bh_svg::to_generator_paths(dxf_tab_paths(bytes, opts, fonts)?, axes)))
 }
 
 #[cfg(test)]
@@ -2076,6 +2074,17 @@ mod tests {
     }
 
     /// 一条很长的曲线阵列几十万份：点数到上限就停，不把内存撑爆。
+    #[test]
+    fn long_arrays_are_drawn_in_full_and_embedded_objects_are_ignored() {
+        let dxf = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n0\nLINE\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDBLK\n0\nENDSEC\n\
+            0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n70\n800\n71\n1\n44\n2\n0\nENDSEC\n0\nEOF\n";
+        assert_eq!(tab(dxf, &FontLibrary::new(&[])).len(), 800, "以前只画 512 个，也不说");
+        // 2018 格式的多行文字：101 后面是内嵌对象，那里的 11/21 是插入点，1 是同一段文字
+        let dxf = entities(4, "0\nMTEXT\n10\n0\n20\n0\n40\n10\n1\nAB\n101\nEmbedded Object\n11\n0\n21\n50\n1\nAB\n");
+        let svg = DxfDocument::parse(dxf.as_bytes(), DxfEncoding::Auto).unwrap().to_svg();
+        assert!(!svg.contains("rotate(90)") && svg.matches("AB").count() == 1, "{svg}");
+    }
+
     #[test]
     fn huge_arrays_stop_at_the_point_limit() {
         let mut b = String::from("0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n0\nSPLINE\n70\n0\n71\n3\n");

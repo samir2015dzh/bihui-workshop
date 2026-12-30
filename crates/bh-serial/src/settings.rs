@@ -312,10 +312,6 @@ impl EbbSettings {
     pub const MIN_SPEED: f32 = 1.31;
     /// `MAX_SPEED`：步/秒上限，`XM` 拼速度时用。
     pub const MAX_SPEED: f32 = 25000.0;
-    /// `MAX_PEN_VALUE`：`max_pen_value`（兜底 32767），properties 里是 30000。
-    pub const MAX_PEN_VALUE: i32 = 30000;
-    /// `MAX_PEN_SPEED`：`max_pen_speed`（兜底 3000），properties 里是 32767。
-    pub const MAX_PEN_SPEED: i32 = 32767;
 
     /// `applyToMachine()` 要发的五行：`SC,4,抬笔`、`SC,5,落笔`、`SC,11,抬笔速度`、`SC,12,落笔速度`、`V`。
     pub fn apply_lines(&self) -> Vec<String> {

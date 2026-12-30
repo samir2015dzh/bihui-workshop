@@ -213,6 +213,65 @@ mod tests {
         v
     }
 
+    /// 画布没改过的元素用上次排好的：每一步都要和全部重新排的一模一样。
+    #[test]
+    fn reused_layout_equals_a_fresh_one() {
+        let k = kit("laid", MachineType::Grbl);
+        let add = |id: Option<usize>, text: &str, x: f32| {
+            let r = serde_json::from_value(json!({"id":id,"name":"字","text":text,"xMm":x,"yMm":10.0,"widthMm":60.0,"sizeMm":7.0,"spaceMm":0.5,"lineGapOffsetMm":1.0,
+                "rotationDeg":0.0,"fonts":["t.gfont"],"chances":[20],"autoGp":false,"gpNum":0,"firstLineAlign":"LEFT"}));
+            crate::excel_upsert_text(&k.state, r.unwrap()).unwrap();
+        };
+        let page = || {
+            let i = k.state.inner.lock().unwrap();
+            format!("{:?}{:?}", i.last_pages_preview_mm, i.last_pages_machine)
+        };
+        let same = |what: &str| {
+            crate::render_excel_snapshot(&k.state).unwrap();
+            let used = page();
+            {
+                let mut d = k.state.doc.lock().unwrap();
+                let e = d.engine.as_mut().unwrap();
+                e.fonts = bh_layout::FontLib::open(e.fonts.file_paths()[0].parent().unwrap()).unwrap();
+            }
+            crate::render_excel_snapshot(&k.state).unwrap();
+            assert!(used == page(), "{what}");
+            assert!(used.len() > 100);
+        };
+        for (i, t) in ["一二三", "四五", "一二三"].iter().enumerate() {
+            add(None, t, 10.0 * i as f32);
+        }
+        k.line(vec![[0.0, 0.0], [30.0, 10.0]], 20.0, 20.0);
+        same("刚放上");
+        add(Some(1), "四五六七", 12.0);
+        same("改中间一个的字，后面的抖动跟着变");
+        let edit = |f: &dyn Fn(&mut Vec<bh_config::template::Element>)| f(&mut k.state.doc.lock().unwrap().template.items);
+        edit(&|v| (v[0].x, v[0].rotation) = (99.0, Some(0.5)));
+        same("只挪、只转");
+        edit(&|v| v.swap(0, 2));
+        same("换先后");
+        edit(&|v| drop(v.remove(1)));
+        same("删一个");
+        k.state.doc.lock().unwrap().engine.as_mut().unwrap().fs.morph = Some(Default::default());
+        same("改字体设置");
+        k.state.inner.lock().unwrap().glyph_seed(2, true);
+        same("刷新");
+    }
+
+    /// 去空的页签转一圈再回文字页：路径要在，不能画面有字、点写却说没有路径。
+    #[test]
+    fn word_page_can_be_written_after_visiting_an_empty_tab() {
+        let k = kit("empty_tab", MachineType::Grbl);
+        let points = || k.state.inner.lock().unwrap().last_pages_machine.iter().flatten().count();
+        crate::render_word_tab(&k.state, word_req("一二三")).unwrap();
+        let n = points();
+        assert!(n > 0);
+        crate::activate_empty_mode(&k.state, 4).unwrap();
+        assert_eq!(points(), 0);
+        crate::render_word_tab(&k.state, word_req("一二三")).unwrap();
+        assert_eq!(points(), n);
+    }
+
     #[test]
     fn text_comes_back_after_a_crash_with_its_formatting() {
         let home = kit("textsave_home", MachineType::Grbl);

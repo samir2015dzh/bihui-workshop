@@ -203,9 +203,6 @@ impl Win {
             };
             *me.refr.borrow_mut() = r;
             me.share();
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }
@@ -443,7 +440,10 @@ impl Win {
             let n = self.written();
             let total = self.chars.borrow().len();
             self.say(format!("已保存「{ch}」，写好 {n} / {total} 个。"));
-            self.go(self.next_open());
+            // 存盘的空档里已经点了别的字、写上了：别把人带走
+            if self.ch() == Some(ch) {
+                self.go(self.next_open());
+            }
         }
     }
 
@@ -566,9 +566,6 @@ impl Win {
                                 me.go(me.next_open());
                             } else {
                                 me.share();
-                                if !crate::dlg::is_open(&*me) {
-                                    return;
-                                }
                                 if crate::dlg::paint_ok(&*me) {
                                     me.paint();
                                 }
@@ -582,8 +579,10 @@ impl Win {
                         // 电脑这边写了一半的字先存上，和在电脑上点字表一样
                         if i != me.cur.get() {
                             me.keep();
+                            me.go(i);
+                        } else {
+                            me.share();
                         }
-                        me.go(i);
                     }
                 }
                 Msg::Skip { ch } => {
@@ -742,6 +741,9 @@ impl Win {
 }
 
 impl Dialog for Win {
+    fn leaving(self: Rc<Self>) {
+        self.keep();
+    }
     fn repaint(self: Rc<Self>) {
         self.paint();
     }
@@ -1006,9 +1008,6 @@ impl Dialog for Win {
                 if self.lan.borrow().is_some() {
                     self.phone_off();
                     self.say("手机录字已停止。");
-                    if !crate::dlg::is_open(&*self) {
-                        return;
-                    }
                     if crate::dlg::paint_ok(&*self) {
                         self.paint();
                     }
@@ -1045,10 +1044,12 @@ impl Dialog for Win {
             }
             CvEv::Press { x, y, .. } => {
                 if let Some(i) = self.grid_hit(x, y) {
+                    // 点的就是正在写的这个：什么都不动，写了一半的还在
                     if i != self.cur.get() {
                         self.keep();
+                        self.go(i);
                     }
-                    return self.go(i);
+                    return;
                 }
                 let Some(q) = self.to_unit(x, y) else { return };
                 if self.mode.get() == Mode::Edit {
@@ -1214,9 +1215,6 @@ impl Fill {
                 return;
             }
             *me.samples.borrow_mut() = v;
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }

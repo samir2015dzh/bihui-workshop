@@ -333,46 +333,12 @@ impl GFont {
             };
 
             let count = r.i32()?.max(0) as usize;
-            let cap = count.min(r.remaining() / 10);
-            let mut previews = HashMap::with_capacity(cap);
-            let mut preview_order = Vec::with_capacity(cap);
-            for _ in 0..count {
-                let g = Glyph::read(&mut r)?;
-                preview_order.push(g.ch);
-                previews.insert(g.ch, g);
-            }
-
-            let (zip, entries) = if header.glyph_count != 0 {
-                let start = r.pos();
-                let mut z = zip::ZipArchive::new(Cursor::new(data[start..].to_vec()))?;
-                let mut entries = Vec::with_capacity(z.len());
-                for i in 0..z.len() {
-                    let f = z.by_index_raw(i)?;
-                    let name = String::from_utf8_lossy(f.name_raw()).into_owned();
-                    let ch = if version < 3 {
-                        name.encode_utf16().next().ok_or_else(|| Error::BadEntryName(name.clone()))?
-                    } else {
-                        name.trim().parse::<i32>().map_err(|_| Error::BadEntryName(name.clone()))? as u16
-                    };
-                    entries.push((i, ch));
+            gather(header, count, &mut r, &data, |name| {
+                if version < 3 {
+                    name.encode_utf16().next()
+                } else {
+                    name.trim().parse::<i32>().ok().map(|n| n as u16)
                 }
-                (Some(z), entries)
-            } else {
-                (None, Vec::new())
-            };
-            let mut by_char = HashMap::with_capacity(entries.len());
-            for &(i, ch) in &entries {
-                by_char.entry(ch).or_insert(i);
-            }
-            Ok(GFont {
-                header,
-                previews,
-                preview_order,
-                zip,
-                entries,
-                by_char,
-                real_cache: HashMap::new(),
-                derived_cache: HashMap::new(),
             })
         })();
         match standard {
@@ -709,23 +675,53 @@ fn read_legacy_fields(r: &mut Reader) -> Result<Header, Error> {
     })
 }
 
+/// 旧版字体的头和预览字个数。
+fn legacy_head(r: &mut Reader) -> Result<(Header, usize), Error> {
+    let legacy_ver = r.i32()?;
+    if !matches!(legacy_ver, 0 | 1) {
+        return Err(Error::UnsupportedVersion(legacy_ver));
+    }
+    let header = read_legacy_fields(r)?;
+    let at_pc = r.pos();
+    let raw_pc = r.i32()?;
+    if !(0..=512).contains(&raw_pc) {
+        return Err(Error::BadLength(at_pc, raw_pc));
+    }
+    Ok((header, raw_pc as usize))
+}
+
+/// 头后面的部分：`count` 个预览字，再是装着真字形的 zip；`code` 从条目名认出是哪个字。
+fn gather(header: Header, count: usize, r: &mut Reader, data: &[u8], code: impl Fn(&str) -> Option<u16>) -> Result<GFont, Error> {
+    let cap = count.min(r.remaining() / 10);
+    let mut previews = HashMap::with_capacity(cap);
+    let mut preview_order = Vec::with_capacity(cap);
+    for _ in 0..count {
+        let g = Glyph::read(r)?;
+        preview_order.push(g.ch);
+        previews.insert(g.ch, g);
+    }
+    let (mut zip, mut entries, mut by_char) = (None, Vec::new(), HashMap::new());
+    if header.glyph_count != 0 {
+        let mut z = zip::ZipArchive::new(Cursor::new(data[r.pos()..].to_vec()))?;
+        for i in 0..z.len() {
+            // 条目名按 UTF-8 读
+            let name = String::from_utf8_lossy(z.by_index_raw(i)?.name_raw()).into_owned();
+            let ch = code(&name).ok_or(Error::BadEntryName(name))?;
+            entries.push((i, ch));
+            by_char.entry(ch).or_insert(i);
+        }
+        zip = Some(z);
+    }
+    Ok(GFont { header, previews, preview_order, zip, entries, by_char, real_cache: HashMap::new(), derived_cache: HashMap::new() })
+}
+
 fn parse_legacy_header_and_previews(
     data: &[u8],
     max_glyphs: usize,
     require_zip_anchor: bool,
 ) -> Result<(Header, Vec<Glyph>), Error> {
     let mut r = Reader::new(data);
-    let legacy_ver = r.i32()?;
-    if !matches!(legacy_ver, 0 | 1) {
-        return Err(Error::UnsupportedVersion(legacy_ver));
-    }
-    let header = read_legacy_fields(&mut r)?;
-    let at_pc = r.pos();
-    let raw_pc = r.i32()?;
-    if !(0..=512).contains(&raw_pc) {
-        return Err(Error::BadLength(at_pc, raw_pc));
-    }
-    let full_pc = raw_pc as usize;
+    let (header, full_pc) = legacy_head(&mut r)?;
     let mut previews = Vec::with_capacity(full_pc.min(max_glyphs));
     for idx in 0..full_pc {
         let g = Glyph::read(&mut r)?;
@@ -750,62 +746,20 @@ fn parse_legacy_header_and_previews(
 
 fn from_legacy_bytes(data: Vec<u8>) -> Result<GFont, Error> {
     let mut r = Reader::new(&data);
-    let legacy_ver = r.i32()?;
-    if !matches!(legacy_ver, 0 | 1) {
-        return Err(Error::UnsupportedVersion(legacy_ver));
-    }
-    let header = read_legacy_fields(&mut r)?;
-    let at_pc = r.pos();
-    let raw_pc = r.i32()?;
-    if !(0..=512).contains(&raw_pc) {
-        return Err(Error::BadLength(at_pc, raw_pc));
-    }
-    let count = raw_pc as usize;
-    let mut previews = HashMap::with_capacity(count.min(64));
-    let mut preview_order = Vec::with_capacity(count.min(64));
+    let (header, count) = legacy_head(&mut r)?;
+    let empty = header.glyph_count == 0;
+    // 旧格式没有别的记号可认：预览字读完，后面要么正好没了，要么是 zip
+    let mut end = r.clone();
     for _ in 0..count {
-        let g = Glyph::read(&mut r)?;
-        preview_order.push(g.ch);
-        previews.insert(g.ch, g);
+        Glyph::read(&mut end)?;
     }
-
-    let (zip, entries) = if header.glyph_count != 0 {
-        let start = r.pos();
-        if data.get(start..start + 2) != Some(b"PK") {
-            return Err(Error::BadLength(start, 0));
-        }
-        let mut z = zip::ZipArchive::new(Cursor::new(data[start..].to_vec()))?;
-        let mut entries = Vec::with_capacity(z.len());
-        for i in 0..z.len() {
-            let f = z.by_index_raw(i)?;
-            let name = String::from_utf8_lossy(f.name_raw()).into_owned();
-            let ch = name
-                .encode_utf16()
-                .next()
-                .ok_or_else(|| Error::BadEntryName(name.clone()))?;
-            entries.push((i, ch));
-        }
-        (Some(z), entries)
-    } else {
-        if r.remaining() != 0 {
-            return Err(Error::BadLength(r.pos(), r.remaining() as i32));
-        }
-        (None, Vec::new())
-    };
-    let mut by_char = HashMap::with_capacity(entries.len());
-    for &(i, ch) in &entries {
-        by_char.entry(ch).or_insert(i);
+    if empty && end.remaining() != 0 {
+        return Err(Error::BadLength(end.pos(), end.remaining() as i32));
     }
-    Ok(GFont {
-        header,
-        previews,
-        preview_order,
-        zip,
-        entries,
-        by_char,
-        real_cache: HashMap::new(),
-        derived_cache: HashMap::new(),
-    })
+    if !empty && data.get(end.pos()..end.pos() + 2) != Some(b"PK") {
+        return Err(Error::BadLength(end.pos(), 0));
+    }
+    gather(header, count, &mut r, &data, |name| name.encode_utf16().next())
 }
 
 /// 将旧版第 0 代字体升级转换为现代 `.gfont` 字节流（配置了运行时密钥时输出 v5，否则输出无加密 v4）。

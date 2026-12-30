@@ -1,8 +1,8 @@
 use bh_gcode::{Dialect, GenSettings};
 use bh_image::{
-    decode_image_or_pdf, dot, edge, lines, otsu_threshold_slider, process_image_preview_paths,
+    decode_image_or_pdf, dot, edge, lines, otsu_threshold_slider, trace_mode,
     render_polylines_to_jpeg, sketch, squiggle, table_detect, thinning, ImageModeConfig,
-    RasterCanvas,
+    RasterCanvas, TransformOpts,
 };
 use bh_serial::{EbbSettings, GrblPenType, GrblSettings, MarlinPenType, MarlinSettings};
 use bh_svg::Axes;
@@ -110,7 +110,8 @@ proptest! {
             }),
         };
 
-        let paths = process_image_preview_paths(&canvas, &mode, 96, scale, 1.0);
+        let tr = TransformOpts { scale, ..TransformOpts::default() };
+        let paths = trace_mode(&canvas, &mode, &tr).map(|t| t.place(&tr)).unwrap_or_default();
         for p in &paths {
             for &v in &p.coords {
                 prop_assert!(v.is_finite(), "non-finite image path coord: {v}");

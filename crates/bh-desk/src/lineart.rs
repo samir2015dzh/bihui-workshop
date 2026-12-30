@@ -108,11 +108,6 @@ pub fn unload_model(state: &SharedState) {
     bh_ocr::local::unload(&PathBuf::from(crate::ocr::settings(state).local_dir.trim()), &bh_ocr::local::LINEART);
 }
 
-/// 线稿模型装好了没有。
-pub fn has_model(state: &SharedState) -> bool {
-    model_dir(state).is_ok()
-}
-
 /// 下载线稿模型（约 9 MB，别在界面线程里调）。
 pub fn get_model(state: &SharedState) -> Result<(), String> {
     crate::ocr::download_pack(state, bh_ocr::local::LINEART.id, &mut |_, _, _| true)?;

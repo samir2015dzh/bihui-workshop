@@ -88,19 +88,19 @@ impl<T: Clone + PartialEq, M: Clone> History<T, M> {
     }
 
     /// 退一步：调用方把 `at` 处的 `new` 换回 `old`。
-    pub fn undo(&mut self) -> Option<&Step<T, M>> {
+    pub fn undo(&mut self) -> Option<&mut Step<T, M>> {
         let mut s = self.past.pop_back()?;
         // 撤销过的那一步重做回来以后，接着打的字不并进去
         s.time = i64::MIN / 2;
         self.future.push(s);
-        self.future.last()
+        self.future.last_mut()
     }
 
     /// 重做一步：调用方把 `at` 处的 `old` 换成 `new`。
-    pub fn redo(&mut self) -> Option<&Step<T, M>> {
+    pub fn redo(&mut self) -> Option<&mut Step<T, M>> {
         let s = self.future.pop()?;
         self.past.push_back(s);
-        self.past.back()
+        self.past.back_mut()
     }
 }
 

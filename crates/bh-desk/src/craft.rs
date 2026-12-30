@@ -1132,8 +1132,15 @@ mod tests {
         assert_eq!(text(), "一二");
         go(serde_json::json!({"op":"deleteRange","start":0,"end":9}));
         ins("一😀二");
-        go(serde_json::json!({"op":"deleteRange","start":1,"end":2}));
+        go(serde_json::json!({"op":"deleteRange","start":1,"end":2,"next":true}));
         assert_eq!(text(), "一二");
+        // Delete 删的字撤销回来：光标回原处，不选中它（不然接着打字又把它换掉）；选中一段删的，回来还选着
+        let r = go(serde_json::json!({"op":"undo"}));
+        assert_eq!((text().as_str(), r.cursor, r.sel_start, r.sel_end), ("一😀二", 1, 1, 1));
+        go(serde_json::json!({"op":"deleteRange","start":1,"end":3}));
+        let r = go(serde_json::json!({"op":"undo"}));
+        assert_eq!((r.sel_start, r.sel_end), (1, 3));
+        go(serde_json::json!({"op":"redo"}));
         ins(&"三".repeat(3000));
         let r = go(serde_json::json!({"op":"selectOrMove","activePage":0,"cursor":2500,"selStart":2500,"selEnd":2500,"follow":true}));
         assert!(r.active_page > 0 && r.cursor == 2500);
@@ -1187,8 +1194,7 @@ mod tests {
                 let e = doc.engine.as_mut().unwrap();
                 let mut cv = e.canvas.clone();
                 cv.origin_offset = off;
-                let f = if kind == MachineType::Ebb { bh_layout::page::page_paths_ebb } else { bh_layout::page::page_paths };
-                format!("{:?}", f(&items, &mut e.fonts, &mut rng, &e.fs, &cv, &d).unwrap())
+                format!("{:?}", bh_layout::page::page_paths_for(&items, &mut e.fonts, &mut rng, &e.fs, &cv, &d, kind == MachineType::Ebb).unwrap())
             };
             assert_eq!(got, want);
             let mut doc = k.state.doc.lock().unwrap();

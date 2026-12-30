@@ -195,7 +195,28 @@ impl Default for Axes {
     }
 }
 
-/// 步骤 5：画布 （包围盒挪到 `(minx, maxy)` → 原点）+ `coordinate.a.a(List)`
+impl Axes {
+    /// 点按轴向互换、反向（原点另算，见 [`Self::offset`]）。
+    pub fn turn(&self, mut x: f32, mut y: f32) -> (f32, f32) {
+        if self.swap_xy {
+            std::mem::swap(&mut x, &mut y);
+        }
+        (if self.x_rev { -x } else { x }, if self.y_rev { -y } else { y })
+    }
+
+    /// 宽 `w` 高 `h` 的画面按原点角要平移多少，加在 [`Self::turn`] 之后。
+    pub fn offset(&self, w: f32, h: f32) -> (f32, f32) {
+        let (ox, oy) = match self.origin {
+            Origin::LeftUp => (0.0, 0.0),
+            Origin::RightUp => (w, 0.0),
+            Origin::LeftDown => (0.0, -h),
+            Origin::RightDown => (w, -h),
+        };
+        self.turn(-ox, -oy)
+    }
+}
+
+/// 步骤 5：包围盒的 `(minx, maxy)` 挪到原点，再按坐标轴设置换算
 /// （非 EBB 机器）。返回交给 G-code 生成器的路径（生成器自己还会排序）。
 pub fn to_generator_paths(mut paths: Vec<Path>, axes: &Axes) -> Vec<Path> {
     if paths.is_empty() {
@@ -206,60 +227,12 @@ pub fn to_generator_paths(mut paths: Vec<Path>, axes: &Axes) -> Vec<Path> {
     for p in &mut paths {
         p.translate(-q[0], -q[1] - h);
     }
-    // coordinate.a.a(1)：按原点角算画布原点
-    let (ox, oy) = match axes.origin {
-        Origin::LeftUp => (0.0f32, 0.0f32),
-        Origin::RightUp => (w, 0.0),
-        Origin::LeftDown => (0.0, -h * 1.0),
-        Origin::RightDown => (w, -h * 1.0),
-    };
-    let mut out = Vec::with_capacity(paths.len());
-    for p in &paths {
-        let mut b = jpath::Builder::new();
-        let n_pts = p.kinds.len().min(p.xy.len() / 2);
-        for (i, &k) in p.kinds[..n_pts].iter().enumerate() {
-            let (mut x, mut y) = (p.xy[2 * i], p.xy[2 * i + 1]);
-            if axes.swap_xy {
-                std::mem::swap(&mut x, &mut y);
-            }
-            if axes.x_rev {
-                x = -x;
-            }
-            if axes.y_rev {
-                y = -y;
-            }
-            if k == MOVE {
-                b.move_to(x, y);
-            } else if k == LINE {
-                let _ = b.line_to(x, y);
-            }
-        }
-        out.push(b.path);
-    }
-    let mut tx = -ox;
-    let mut ty = -oy;
-    if axes.swap_xy {
-        if axes.x_rev {
-            ty = -ty;
-        }
-        if axes.y_rev {
-            tx = -tx;
-        }
-    } else {
-        if axes.x_rev {
-            tx = -tx;
-        }
-        if axes.y_rev {
-            ty = -ty;
-        }
-    }
-    if axes.swap_xy {
-        std::mem::swap(&mut tx, &mut ty);
-    }
-    for p in &mut out {
+    let (tx, ty) = axes.offset(w, h);
+    for p in &mut paths {
+        p.remap(|x, y| axes.turn(x, y));
         p.translate(tx, ty);
     }
-    out
+    paths
 }
 
 /// 一步到位：SVG 文件内容 → 交给 G-code 生成器的路径（出厂坐标系）。

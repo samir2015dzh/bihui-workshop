@@ -58,11 +58,6 @@ impl MockTransport {
         self.lock().responder = Some(Box::new(f));
     }
 
-    /// 取消自动应答。
-    pub fn clear_responder(&self) {
-        self.lock().responder = None;
-    }
-
     /// 每次 `write` 调用的内容（不清空）。
     pub fn writes(&self) -> Vec<Vec<u8>> {
         self.lock().writes.clone()
@@ -86,11 +81,6 @@ impl MockTransport {
     /// 取走写入记录，连成字符串。
     pub fn take_written_string(&self) -> String {
         String::from_utf8_lossy(&self.take_writes().concat()).into_owned()
-    }
-
-    /// 还有多少块待读。
-    pub fn pending_rx(&self) -> usize {
-        self.lock().rx.len()
     }
 
     /// 模拟拔线/对端关闭。

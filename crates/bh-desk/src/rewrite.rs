@@ -181,7 +181,52 @@ fn even_split(ts: Vec<String>, b: [f32; 4], conf: f32) -> Vec<RChar> {
         .collect()
 }
 
-/// 自动排版时把简单的行内公式写成一行；有上标、根号这类写不成一行的给 `None`。
+/// 公式里有几个因子：`2x`、`RC` 是两个，`U_1`、`12.5`、`\mathrm{min}` 是一个。
+fn factors(raw: &str) -> usize {
+    let cs: Vec<char> = raw.chars().collect();
+    let skip = |mut i: usize| {
+        if cs.get(i) != Some(&'{') {
+            return i + 1;
+        }
+        let mut depth = 0;
+        while i < cs.len() {
+            depth += i32::from(cs[i] == '{') - i32::from(cs[i] == '}');
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        i
+    };
+    let (mut i, mut n) = (0, 0);
+    while i < cs.len() {
+        let st = i;
+        i += 1;
+        match cs[st] {
+            '_' | '^' => i = skip(i),
+            '\\' => {
+                while i < cs.len() && cs[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let name: String = cs[st + 1..i].iter().collect();
+                if matches!(name.as_str(), "text" | "mathrm") {
+                    i = skip(i);
+                }
+                n += usize::from(!matches!(name.as_str(), "" | "left" | "right" | "quad" | "circ"));
+            }
+            c if c.is_ascii_digit() => {
+                while i < cs.len() && (cs[i].is_ascii_digit() || cs[i] == '.') {
+                    i += 1;
+                }
+                n += 1;
+            }
+            c => n += usize::from(c.is_alphabetic()),
+        }
+    }
+    n
+}
+
+/// 自动排版时把简单的行内公式写成一行（`\frac{U}{R}` → `U/R`，`U_1` → `U1`）；有上标、根号这类写不成一行的给 `None`。
 pub fn linear(latex: &str) -> Option<String> {
     fn group(cs: &[char], i: &mut usize) -> Option<String> {
         // 读一个参数：{…} 或单个字符
@@ -241,15 +286,31 @@ pub fn linear(latex: &str) -> Option<String> {
                     let name: String = cs[st..j].iter().collect();
                     i = j;
                     if name.is_empty() {
-                        // \, \; 这类空白
+                        // `\%`、`\{` 写出那个符号；`\,`、`\;` 这类是空白
+                        if let Some(c) = cs.get(i).filter(|c| "%{}&_#$".contains(**c)) {
+                            out.push(*c);
+                        }
                         i += 1;
                         continue;
                     }
                     if name == "frac" {
                         let a = group(&cs, &mut i)?;
+                        let st = i;
                         let b = group(&cs, &mut i)?;
-                        let wrap = |t: String| if t.chars().count() > 1 && t.contains(['+', '-', '×', '·', '÷', '±']) { format!("({t})") } else { t };
-                        out.push_str(&format!("{}/{}", wrap(a), wrap(b)));
+                        let raw: String = cs[st..i].iter().collect();
+                        let rest = conv(&cs[i..].iter().collect::<String>())?;
+                        let wrap = |t: &str, many: bool| if t.chars().count() > 1 && (many || t.contains(['+', '-', '×', '·', '÷', '±'])) { format!("({t})") } else { t.to_string() };
+                        let (a, b) = (wrap(&a, false), wrap(&b, factors(&raw) > 1));
+                        let (prev, next) = (out.trim_end().chars().last(), rest.trim_start().chars().next());
+                        // 写成一行会认错的不写：分式套分式；`2½` 成了 `21/2`；`½x` 成了 `1/2x`
+                        if a.contains('/') || b.contains('/')
+                            || a.starts_with(|c: char| c.is_ascii_digit()) && prev.is_some_and(char::is_alphanumeric)
+                            || next.is_some_and(|c| c.is_ascii_digit() || !b.ends_with(')') && (c.is_alphanumeric() || c == '('))
+                        {
+                            return None;
+                        }
+                        out.push_str(&format!("{a}/{b}{rest}"));
+                        return Some(out);
                     } else if let Some((_, v)) = words.iter().find(|(k, _)| *k == name) {
                         out.push_str(v);
                     } else {
@@ -1878,6 +1939,16 @@ mod tests {
         assert_eq!(linear("I=\\frac{U}{R}").as_deref(), Some("I=U/R"));
         assert_eq!(linear("R_x=\\frac{U_2}{U_1-U_2}R_0").as_deref(), Some("Rx=U2/(U1-U2)R0"));
         assert_eq!(linear("30^\\circ").as_deref(), Some("30°"));
+        // 分式前后紧挨着别的东西，写成一行会认错：不写成一行
+        for s in ["2\\frac{1}{2}", "\\frac{1}{2}\\frac{3}{4}", "\\frac{1}{2}x", "\\frac{1}{2}(a+b)", "\\frac{\\frac{1}{2}}{3}"] {
+            assert_eq!(linear(s), None, "{s}");
+        }
+        for (s, want) in [
+            ("\\frac{1}{2x}", "1/(2x)"), ("\\frac{1}{RC}", "1/(RC)"), ("\\frac{1}{2\\pi}", "1/(2π)"), ("I=\\frac{U}{R_x}", "I=U/Rx"), ("\\frac{s}{\\mathrm{min}}", "s/min"),
+            ("\\frac{1}{2}+\\frac{3}{4}", "1/2+3/4"), ("2\\times\\frac{1}{2}", "2×1/2"), ("2\\frac{U}{R}", "2U/R"), ("50\\%", "50%"), ("\\{1,\\,2\\}", "{1,2}"),
+        ] {
+            assert_eq!(linear(s).as_deref(), Some(want), "{s}");
+        }
         assert_eq!(linear("x^2"), None);
         assert_eq!(linear("\\sqrt{2}"), None);
         // 自动排版：能写成一行的就留在段里，写不成的另起一行

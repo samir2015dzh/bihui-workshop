@@ -52,7 +52,7 @@ struct Win {
 }
 
 fn to_image(f: &Frame) -> slint::Image {
-    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&f.rgba, f.w, f.h))
+    crate::dlg::rgba(&f.rgba, f.w, f.h)
 }
 
 fn online() -> bool {
@@ -269,9 +269,6 @@ impl Win {
                 me.mode.set(Mode::Use);
                 me.say("机器没动，标定停了。");
             }
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }
@@ -302,9 +299,6 @@ impl Win {
             } else {
                 format!("标定好了，偏差约 {e:.1} 毫米。现在在画面上点一下，笔就移过去。")
             });
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }
@@ -338,9 +332,6 @@ impl Win {
                         me.mark.set(Some([0.0, 0.0]));
                         me.say(format!("对好了：零点比标定时挪了 ({:.1}, {:.1}) 毫米。", z[0], z[1]));
                     }
-                    if !crate::dlg::is_open(&*me) {
-                        return;
-                    }
                     if crate::dlg::paint_ok(&*me) {
                         me.paint();
                     }
@@ -360,9 +351,6 @@ impl Win {
                         me.mark.set(Some(t));
                         me.say(format!("笔抬着移到 ({:.1}, {:.1}) 毫米。", t[0], t[1]));
                     }
-                    if !crate::dlg::is_open(&*me) {
-                        return;
-                    }
                     if crate::dlg::paint_ok(&*me) {
                         me.paint();
                     }
@@ -380,9 +368,6 @@ impl Win {
                 app().toast("画布这一页还没有要写的内容");
             }
             *me.content.borrow_mut() = c;
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }
@@ -543,9 +528,6 @@ impl Dialog for Win {
                 if v == "1" {
                     self.load_content();
                 }
-                if !crate::dlg::is_open(&*self) {
-                    return;
-                }
                 if crate::dlg::paint_ok(&*self) {
                     self.paint();
                 }
@@ -567,9 +549,6 @@ impl Dialog for Win {
                         self.delta.set([0.0, 0.0]);
                         self.mark.set(Some([0.0, 0.0]));
                         self.say(if moved { "零点挪好了。回主窗口点「开始书写」，就写在蓝线的位置。" } else { "零点就在笔现在的地方。回主窗口点「开始书写」，从这里写。" });
-                    }
-                    if !crate::dlg::is_open(&*self) {
-                        return;
                     }
                     if crate::dlg::paint_ok(&*self) {
                         self.paint();

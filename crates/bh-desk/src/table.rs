@@ -405,7 +405,7 @@ fn write(el: &mut Element, g: &Grid) {
 
 fn sheet_at(doc: &bh_api::Doc, id: usize) -> Result<Element, String> {
     let el = doc.template.items.get(id).filter(|e| e.kind() == ElementKind::Sheet).ok_or("选中的不是表格")?;
-    if el.extra.get("locked").and_then(Value::as_bool) == Some(true) {
+    if crate::multi::locked(el) {
         return Err("该表格已锁定，请先右键解锁".into());
     }
     Ok(el.clone())
@@ -456,7 +456,7 @@ pub fn excel_preview_sheet_sizes(state: &SharedState, id: usize, widths: Vec<f32
     let dpi = eng.canvas.dpi;
     let mut rng = Rngs::with_seed(seed);
     let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng, fs: &eng.fs, dpi };
-    let paths = load_sheet(&mut ctx, &el, &d).map_err(|e| e.to_string())?;
+    let paths = bh_layout::sheet::load_sheet(&mut ctx, &el, &d).map_err(|e| e.to_string())?;
     let p = bh_layout::page::Placed { x: el.x as f32, y: el.y as f32, rotation: el.rotation.unwrap_or(0.0) as f32, paths };
     let mm = |v: Vec<[f32; 2]>| v.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect();
     Ok(paths_to_polylines(&p.world_paths()).into_iter().map(mm).collect())

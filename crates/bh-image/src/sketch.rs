@@ -28,11 +28,6 @@ impl Default for SketchOpts {
     }
 }
 
-/// 按原图一个像素画到纸上 1 倍算行距，见 [`sketch_paths_scaled`]。
-pub fn sketch_paths(img: &RasterCanvas, opts: &SketchOpts) -> Vec<Path> {
-    sketch_paths_scaled(img, opts, 1.0)
-}
-
 /// 生成像素坐标系下的交叉排线（像素角为整数）。`paper_k` 是原图一个像素画到纸上放大的倍数
 /// （内部缩放 × 用户缩放），用来把「每毫米几条」换成原图上的行距：以前按像素取整又不管缩放，
 /// PDF、大图或者调了缩放以后纸上的线距就不是设的值。

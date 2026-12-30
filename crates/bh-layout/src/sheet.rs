@@ -492,11 +492,7 @@ pub fn batch_export_sheets(
         work_items[sheet_element_index].extra.insert("data".into(), slice_val);
         work_items[sheet_element_index].extra.insert("allData".into(), all_val);
 
-        let paths = if matches!(dialect, bh_gcode::Dialect::Ebb(_)) {
-            crate::page::page_paths_ebb(&work_items, fonts, rng, fs, canvas, d)?
-        } else {
-            crate::page::page_paths(&work_items, fonts, rng, fs, canvas, d)?
-        };
+        let paths = crate::page::page_paths_for(&work_items, fonts, rng, fs, canvas, d, matches!(dialect, bh_gcode::Dialect::Ebb(_)))?;
         if !paths.is_empty() {
             let gcode = bh_gcode::generate(&paths, opt, gen_settings, dialect);
             let sheet_number = idx + 1;

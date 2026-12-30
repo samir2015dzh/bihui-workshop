@@ -9,7 +9,7 @@ use bh_image::sketch::SketchOpts;
 use bh_image::squiggle::SquiggleOpts;
 use bh_image::thinning::ThinningOpts;
 use bh_image::{
-    decode_image_or_pdf, process_image_mode, ImageModeConfig, RasterCanvas, TransformOpts,
+    decode_image_or_pdf, trace_mode, ImageModeConfig, RasterCanvas, TransformOpts,
 };
 use bh_serial::{GrblPenType, GrblSettings};
 
@@ -74,11 +74,11 @@ fn six_image_modes_end_to_end_on_synthetic_canvas() {
     };
     let tr = TransformOpts::default();
 
-    let sq = process_image_mode(&canvas, &ImageModeConfig::Squiggle(SquiggleOpts::default()), &tr);
-    let th = process_image_mode(&canvas, &ImageModeConfig::Thinning(ThinningOpts::default()), &tr);
-    let ed = process_image_mode(&canvas, &ImageModeConfig::Edge(EdgeOpts::default()), &tr);
-    let ln = process_image_mode(&canvas, &ImageModeConfig::Lines(LinesOpts::default()), &tr);
-    let sk = process_image_mode(&canvas, &ImageModeConfig::Sketch(SketchOpts::default()), &tr);
+    let sq = trace_mode(&canvas, &ImageModeConfig::Squiggle(SquiggleOpts::default()), &tr).unwrap().place(&tr);
+    let th = trace_mode(&canvas, &ImageModeConfig::Thinning(ThinningOpts::default()), &tr).unwrap().place(&tr);
+    let ed = trace_mode(&canvas, &ImageModeConfig::Edge(EdgeOpts::default()), &tr).unwrap().place(&tr);
+    let ln = trace_mode(&canvas, &ImageModeConfig::Lines(LinesOpts::default()), &tr).unwrap().place(&tr);
+    let sk = trace_mode(&canvas, &ImageModeConfig::Sketch(SketchOpts::default()), &tr).unwrap().place(&tr);
     assert!(!sq.is_empty());
     assert!(!th.is_empty());
     assert!(!ed.is_empty());
@@ -137,11 +137,8 @@ fn pure_rust_pdf_rendering_and_pipeline() {
 
     // 第 2 页直接送入边缘轮廓管线，验证输出物理毫米尺寸 = 160pt × 25.4/72 = 56.44mm 宽、40pt = 14.11mm 高
     let (canvas1, internal_scale) = decode_image_or_pdf(&pdf_bytes, 1, 200.0, 96, 4000).unwrap();
-    let paths = process_image_mode(
-        &canvas1,
-        &ImageModeConfig::Edge(EdgeOpts::default()),
-        &TransformOpts { internal_scale, ..TransformOpts::default() },
-    );
+    let tr = TransformOpts { internal_scale, ..TransformOpts::default() };
+    let paths = trace_mode(&canvas1, &ImageModeConfig::Edge(EdgeOpts::default()), &tr).unwrap().place(&tr);
     assert_eq!(paths.len(), 1);
     let b = bbox(&paths);
     let w_mm = b[2] - b[0];

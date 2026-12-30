@@ -306,7 +306,7 @@ pub struct WordDoc {
     fonts: FontPick,
     /// 抖动（随机字距、字形缩放旋转、Y 向抖动、首字位移）的随机源起点。每次重排都从这里重新抽，
     /// 同一份文字不管是一次贴进来的还是一个字一个字打出来的，抖动都一样；只有 [`Self::process`]（刷新）
-    /// 或 [`Self::set_jitter_seed`] 换起点后才变。不写进 `.word`。
+    /// 后才变。不写进 `.word`。
     jitter: Rngs,
     /// 给新字（和刷新时）抽字体用的随机源，跟着插入一直往下走，不随每次编辑重置。
     /// 以前和抖动共用一个每次编辑都重新播种的随机源，一个字一个字地打，每次抽到的都是同一款字体。不写进 `.word`。
@@ -412,12 +412,6 @@ impl WordDoc {
             pick: Rngs::with_seed(pick_seed),
             orig_font_path,
         }
-    }
-
-    /// 换抖动的随机源起点（不重排；接着调 [`Self::relayout`] 或别的编辑操作生效）。
-    /// 调用方想让文档跟某个保存下来的种子走（比如每页各自的「刷新」种子）时用。
-    pub fn set_jitter_seed(&mut self, seed: i64) {
-        self.jitter = Rngs::with_seed(seed);
     }
 
     /// 给字 `ch` 抽字体：用文档自己的抽字体随机源，不动 `ctx.rng`。
@@ -727,14 +721,6 @@ impl WordDoc {
         self.current_indent = indent;
         for p in &mut self.paragraphs {
             p.indent = indent;
-        }
-        self.relayout(ctx, 0, false);
-    }
-
-    /// 设置全部字符的行对齐方式并重排。
-    pub fn set_all_align(&mut self, ctx: &mut Ctx, align: WordLineAlign) {
-        for c in &mut self.chars {
-            c.align = align;
         }
         self.relayout(ctx, 0, false);
     }
@@ -1222,7 +1208,7 @@ impl WordDoc {
     }
 
     ///
-    /// 抖动每次都从文档自己的起点（[`Self::process`] / [`Self::set_jitter_seed`] 定的）重新抽，不看 `ctx.rng`，
+    /// 抖动每次都从文档自己的起点（[`Self::process`] 定的）重新抽，不看 `ctx.rng`，
     /// 结果只和文字、格式、起点有关，和这份文字是怎么编辑出来的无关；`ctx.rng` 排完原样还回去。
     /// 因为抖动要从头抽才一致，不和原实现对照时 `from_page` 不起作用，总是整篇重排。
     pub fn relayout(&mut self, ctx: &mut Ctx, from_page: usize, refresh_fonts: bool) {
@@ -1467,24 +1453,15 @@ impl WordDoc {
     }
 
     pub fn machine_paths_for(&self, page: usize, canvas: &Canvas, ebb: bool) -> Vec<Path> {
-        if ebb {
-            canvas.to_machine_mm_ebb(self.page_info.page_width, self.page_info.page_height, self.page_paths_px(page))
-        } else {
-            canvas.to_machine_mm(self.page_info.page_width, self.page_info.page_height, self.page_paths_px(page))
-        }
-    }
-
-    /// 全部页交给 G-code 生成器的路径（对应 `k.getExportGcodeGenerator`）。
-    pub fn all_machine_paths(&self, canvas: &Canvas) -> Vec<Vec<Path>> {
-        self.all_machine_paths_for(canvas, false)
+        canvas.to_machine_mm(self.page_info.page_width, self.page_info.page_height, self.page_paths_px(page), ebb)
     }
 
     pub fn all_machine_paths_for(&self, canvas: &Canvas, ebb: bool) -> Vec<Vec<Path>> {
-        (0..self.pages.len()).map(|i| self.machine_paths_for(i, canvas, ebb)).collect()
+        crate::par_map(self.pages.len(), |i| self.machine_paths_for(i, canvas, ebb))
     }
 
     /// 导出成文件时该出几页：去掉末尾一行都没有的空页（文末是换行/分页符、正好排满一页时为了放光标留的那张），至少 1 页。
-    /// [`Self::all_machine_paths`] 仍按 [`Self::page_count`] 给全部页（界面上这张空页要能翻到、写它什么也不画），
+    /// [`Self::all_machine_paths_for`] 仍按 [`Self::page_count`] 给全部页（界面上这张空页要能翻到、写它什么也不画），
     /// 批量导出 G-code 文件时取前 `export_page_count()` 页，就不会多出一个空文件。
     pub fn export_page_count(&self) -> usize {
         let n = self.pages.iter().rposition(|p| !p.lines.is_empty()).map_or(0, |i| i + 1);

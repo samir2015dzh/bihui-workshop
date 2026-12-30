@@ -37,16 +37,6 @@ impl Default for SquiggleOpts {
     }
 }
 
-/// 生成像素坐标系下的波浪折线（原点左上，y 向下）。
-pub fn squiggle_paths(img: &RasterCanvas, opts: &SquiggleOpts) -> Vec<Path> {
-    try_squiggle_paths(img, opts).unwrap_or_default()
-}
-
-/// 生成波浪折线（原图一个像素画到纸上 1 倍），见 [`try_squiggle_paths_scaled`]。
-pub fn try_squiggle_paths(img: &RasterCanvas, opts: &SquiggleOpts) -> Result<Vec<Path>, crate::Error> {
-    try_squiggle_paths_scaled(img, opts, 1.0)
-}
-
 /// 每两个点之间相位最多走这么多（弧度）。以前一步能走 2 弧度以上，一个波只剩两三个点，画出来是乱折线。
 const MAX_DPHI: f32 = 0.8;
 

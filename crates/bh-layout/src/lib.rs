@@ -30,3 +30,30 @@ pub mod word;
 pub use fontlib::FontLib;
 pub use page::{page_paths, Canvas, Error};
 pub use rng::Rngs;
+
+/// 0..n 每个算一次 `f`，分到各个核上，结果按顺序排好。一页页互不相干的活（换算坐标、出 G-code）用。
+pub fn par_map<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let t = std::thread::available_parallelism().map_or(1, |x| x.get()).min(n);
+    if t <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < n).map(|i| (i, f(i)))).collect::<Vec<_>>();
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..t).map(|_| s.spawn(work)).collect();
+        hs.into_iter().flat_map(|h| h.join().expect("分页计算出错")).collect()
+    });
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// 一大页的笔画切成小份分到各个核上，结果按原来的先后接好。`f` 对每一笔单独算，切在哪都一样。
+pub fn par_parts<T: Sync, R: Send>(v: &[T], f: impl Fn(&[T]) -> Vec<R> + Sync) -> Vec<R> {
+    const PART: usize = 2048;
+    if v.len() <= PART {
+        return f(v);
+    }
+    let parts: Vec<&[T]> = v.chunks(PART).collect();
+    par_map(parts.len(), |i| f(parts[i])).into_iter().flatten().collect()
+}

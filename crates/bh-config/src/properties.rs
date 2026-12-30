@@ -107,7 +107,7 @@ fn unescape(s: &str) -> String {
 }
 
 /// 读 `app\default.properties`，缺的键用调用处给的默认值。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DefaultConfig {
     map: HashMap<String, String>,
 }

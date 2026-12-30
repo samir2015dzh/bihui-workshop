@@ -387,9 +387,6 @@ impl Rw {
                 }
                 Err(e) => *me.warn.borrow_mut() = e,
             }
-            if !dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }
@@ -633,7 +630,8 @@ impl Rw {
         let mut p = self.past.borrow_mut();
         p.push(self.lines.borrow().clone());
         if p.len() > 50 {
-            p.remove(0);
+            // 最早那份留着：一路撤到底回到刚识别完的样子，「改过没有」也才判得对
+            p.remove(1);
         }
     }
 
@@ -1277,7 +1275,7 @@ const SHOWN_SIDE: u32 = 2600;
 async fn build(kind: Kind, frame: Arc<Frame>, width_mm: Option<f32>, name: String) -> Option<Rc<Rw>> {
     let f = frame.clone();
     let p = crate::app::ok(free(move |_| Ok(bh_desk::grab::preview(&f, SHOWN_SIDE))).await)?;
-    let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&p.rgba, p.w, p.h));
+    let img = crate::dlg::rgba(&p.rgba, p.w, p.h);
     let hand = {
         let a = app();
         let st = a.st.borrow();

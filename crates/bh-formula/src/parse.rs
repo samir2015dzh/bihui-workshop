@@ -225,20 +225,30 @@ fn font_map(name: &str) -> fn(char) -> char {
     }
 }
 
-fn map_font_nodes(nodes: Vec<Node>, map_fn: fn(char) -> char) -> Vec<Node> {
+/// 字体命令管到花括号里的全部：上下标、分子分母、根号里面都算。
+fn map_font_nodes(mut nodes: Vec<Node>, map_fn: fn(char) -> char) -> Vec<Node> {
+    nodes.iter_mut().for_each(|n| map_font(n, map_fn));
     nodes
-        .into_iter()
-        .map(|n| match n {
-            Node::Char { c, class } => Node::Char { c: map_fn(c), class },
-            Node::Group(v) => Node::Group(map_font_nodes(v, map_fn)),
-            Node::Scripts { base, sup, sub } => Node::Scripts {
-                base: Box::new(map_font_nodes(vec![*base], map_fn).into_iter().next().unwrap_or(Node::Group(vec![]))),
-                sup,
-                sub,
-            },
-            other => other,
-        })
-        .collect()
+}
+
+fn map_font(n: &mut Node, f: fn(char) -> char) {
+    let all = |v: &mut [Node]| v.iter_mut().for_each(|n| map_font(n, f));
+    match n {
+        Node::Char { c, .. } => *c = f(*c),
+        Node::Group(v) | Node::Boxed(v) | Node::Phantom(v) => all(v),
+        Node::LeftRight { body, .. } | Node::Accent { body, .. } | Node::OverUnderBrace { body, .. } | Node::Cancel { body, .. } => all(body),
+        Node::Frac { num, den, .. } | Node::Binom { num, den, .. } => [num, den].into_iter().for_each(|v| all(v)),
+        Node::OverUnder { label, base, .. } => [label, base].into_iter().for_each(|v| all(v)),
+        Node::Sqrt { index, body } => index.iter_mut().chain([body]).for_each(|v| all(v)),
+        Node::XArrow { sub, sup, .. } => sub.iter_mut().chain([sup]).for_each(|v| all(v)),
+        Node::Substack(rows) => rows.iter_mut().for_each(|v| all(v)),
+        Node::Matrix { rows, .. } => rows.iter_mut().flatten().for_each(|v| all(v)),
+        Node::Scripts { base, sup, sub } => {
+            sup.iter_mut().chain(sub).for_each(|v| all(v));
+            map_font(base, f);
+        }
+        Node::Text(_) | Node::BigOp { .. } | Node::OpName { .. } | Node::Space { .. } | Node::BigDelim { .. } | Node::Style(_) => {}
+    }
 }
 
 /// 小写希腊字母（斜体）。
@@ -1355,6 +1365,8 @@ mod tests {
         let draw = |s: &str| format!("{:?}", crate::outline_mm(s, 10.0).unwrap());
         let same = |a: &str, b: &str| assert_eq!(draw(a), draw(b), "{a}");
         same("{\\bf AB}C", "\\mathbf{AB}C");
+        same("\\mathrm{x_{max}}", "\\mathrm{x}_{\\mathrm{max}}");
+        same("\\mathbf{\\frac{a}{\\sqrt{b}}}", "\\frac{\\mathbf{a}}{\\sqrt{\\mathbf{b}}}");
         same("x{\\rm ABC}_1", "x\\mathrm{ABC}_1");
         same("{\\bf A \\rm B}", "\\mathbf{A}\\mathrm{B}");
         same("{\\bf A \\over B}", "{\\mathbf{A} \\over \\mathbf{B}}");

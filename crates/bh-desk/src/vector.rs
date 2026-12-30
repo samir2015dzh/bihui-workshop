@@ -101,8 +101,7 @@ pub fn render_vector_file_tab(
     bh_svg::finish_tab(&mut paths, simplify_slider.clamp(0, 100), k, true);
     rotate_raw_svg_paths_cw(&mut paths, angle);
 
-    let screen = SvgAxes { origin: SvgOrigin::LeftUp, swap_xy: false, x_rev: false, y_rev: true };
-    let preview_paths = svg_paths_to_gcode(&to_generator_paths(paths.clone(), &screen));
+    let preview_paths = svg_paths_to_gcode(to_generator_paths(paths.clone(), &SvgAxes::default()));
     let preview_stats = tempo::stats(&preview_paths, &profile);
     let raw_w = (preview_stats.bbox_mm[2] - preview_stats.bbox_mm[0]).max(0.1);
     let raw_h = (preview_stats.bbox_mm[3] - preview_stats.bbox_mm[1]).max(0.1);
@@ -113,32 +112,16 @@ pub fn render_vector_file_tab(
     let machine_paths = if profile.machine.kind == Some(MachineType::Ebb) {
         screen_paths_to_ebb(&preview_paths, raw_w)
     } else {
-        svg_paths_to_gcode(&to_generator_paths(paths, &axes_to_svg(&profile.axes)))
+        svg_paths_to_gcode(to_generator_paths(paths, &axes_to_svg(&profile.axes)))
     };
 
     let stats = tempo::stats(&machine_paths, &profile);
     let polylines = paths_to_polylines(&preview_paths);
     let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
-    inner.last_pages_machine = vec![machine_paths];
-    inner.last_pages_preview_mm = vec![polylines.clone()];
-    inner.last_guide_polylines_mm.clear();
-    inner.last_page_size_mm = (pw, ph);
-    inner.last_transform_size_mm = (raw_w, raw_h);
-    inner.last_ext_shift = (0.0, 0.0);
-    inner.last_active_frontend_mode = mode;
+    inner.set_pages(mode, vec![machine_paths], vec![polylines.clone()], (pw, ph), (raw_w, raw_h));
     inner.last_sort_paths = true;
-    inner.last_dot_points = None;
-    inner.external_gcode = None;
 
-    Ok(MultiPagePreviewResp {
-        page_width_mm: pw,
-        page_height_mm: ph,
-        page_count: 1,
-        pages_polylines_mm: vec![polylines],
-        guide_polylines_mm: Vec::new(),
-        stats,
-        grid_line_infos: None,
-    })
+    Ok(MultiPagePreviewResp::one(pw, ph, polylines, stats))
 }
 
 #[cfg(test)]

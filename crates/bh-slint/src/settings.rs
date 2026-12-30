@@ -482,9 +482,6 @@ impl Settings {
                 if old != new {
                     app().touch();
                 }
-                if !crate::dlg::is_open(&*self) {
-                    return;
-                }
                 if crate::dlg::paint_ok(&*self) {
                     self.paint();
                 }

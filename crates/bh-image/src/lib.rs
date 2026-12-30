@@ -22,7 +22,7 @@ pub mod table_detect;
 pub mod thinning;
 
 use bh_gcode::Path as GcodePath;
-use bh_svg::{Axes, Origin, Path as SvgPath, LINE, MOVE};
+use bh_svg::{Axes, Path as SvgPath, LINE, MOVE};
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 
@@ -50,10 +50,6 @@ pub struct RasterCanvas {
 impl RasterCanvas {
     pub fn gray_at(&self, x: usize, y: usize) -> u8 {
         self.gray[y * self.width + x]
-    }
-
-    pub fn dot_gray_at(&self, x: usize, y: usize) -> u8 {
-        self.dot_gray[y * self.width + x]
     }
 
     /// 按屏幕方向顺时针旋转 90° 的整数倍。
@@ -298,6 +294,14 @@ pub struct TransformOpts {
     pub axes: Axes,
 }
 
+impl TransformOpts {
+    /// 原图一个像素画到纸上多少毫米。
+    fn mm_per_px(&self) -> f32 {
+        let dpi = if self.dpi > 0 { self.dpi as f32 } else { 96.0 };
+        (25.4 / dpi) * self.internal_scale * self.scale
+    }
+}
+
 impl Default for TransformOpts {
     fn default() -> Self {
         TransformOpts {
@@ -312,78 +316,30 @@ impl Default for TransformOpts {
 /// 对齐 `ImageTab.drawScaledPath(paths, true, q(0,0,w,h))` + + `coordinate.a.a(paths)`：
 /// 保留整幅图的像素画幅（白边不裁掉），像素 `(x, y)` 转为机器毫米路径。
 pub fn image_tab_to_generator_paths(mut paths: Vec<SvgPath>, img_w: usize, img_h: usize, tr: &TransformOpts) -> Vec<GcodePath> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let dpi = if tr.dpi > 0 { tr.dpi as f32 } else { 96.0 };
-    let k = (25.4 / dpi) * tr.internal_scale * tr.scale;
+    let k = tr.mm_per_px();
+    let (tx, ty) = tr.axes.offset(img_w as f32 * k, img_h as f32 * k);
     for p in &mut paths {
         p.scale(k, -k);
+        p.remap(|x, y| {
+            let (x, y) = tr.axes.turn(x, y);
+            (x + tx, y + ty)
+        });
     }
-    let w = img_w as f32 * k;
-    let h = img_h as f32 * k;
-    let axes = &tr.axes;
-    let (ox, oy) = match axes.origin {
-        Origin::LeftUp => (0.0_f32, 0.0_f32),
-        Origin::RightUp => (w, 0.0),
-        Origin::LeftDown => (0.0, -h),
-        Origin::RightDown => (w, -h),
-    };
-    let mut tx = -ox;
-    let mut ty = -oy;
-    if axes.swap_xy {
-        if axes.x_rev { ty = -ty; }
-        if axes.y_rev { tx = -tx; }
-        std::mem::swap(&mut tx, &mut ty);
-    } else {
-        if axes.x_rev { tx = -tx; }
-        if axes.y_rev { ty = -ty; }
-    }
+    paths.retain(|p| !p.is_empty());
+    to_gcode(paths)
+}
 
-    let mut out = Vec::with_capacity(paths.len());
-    for p in &paths {
-        let mut gp = GcodePath::new();
-        let n_pts = p.kinds.len().min(p.xy.len() / 2);
-        for (i, &kind) in p.kinds[..n_pts].iter().enumerate() {
-            let (mut x, mut y) = (p.xy[2 * i], p.xy[2 * i + 1]);
-            if axes.swap_xy {
-                std::mem::swap(&mut x, &mut y);
-            }
-            if axes.x_rev {
-                x = -x;
-            }
-            if axes.y_rev {
-                y = -y;
-            }
-            x += tx;
-            y += ty;
-            if kind == MOVE {
-                gp.move_to(x, y);
-            } else if kind == LINE {
-                gp.line_to(x, y);
-            }
-        }
-        if !gp.types.is_empty() {
-            out.push(gp);
-        }
-    }
-    out
+fn to_gcode(paths: Vec<SvgPath>) -> Vec<GcodePath> {
+    paths.into_iter().map(|p| GcodePath { coords: p.xy, types: p.kinds, ..Default::default() }).collect()
 }
 
 /// 对齐 `EdgeTab extends SvgTab`：缩放为毫米后将路径自身包围盒左上角移到原点再应用坐标系。
 pub fn edge_tab_to_generator_paths(mut paths: Vec<SvgPath>, tr: &TransformOpts) -> Vec<GcodePath> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let dpi = if tr.dpi > 0 { tr.dpi as f32 } else { 96.0 };
-    let k = (25.4 / dpi) * tr.internal_scale * tr.scale;
+    let k = tr.mm_per_px();
     for p in &mut paths {
         p.scale(k, -k);
     }
-    bh_svg::to_generator_paths(paths, &tr.axes)
-        .into_iter()
-        .map(|p| GcodePath { coords: p.xy, types: p.kinds, ..Default::default() })
-        .collect()
+    to_gcode(bh_svg::to_generator_paths(paths, &tr.axes))
 }
 
 /// 统一图像模式配置，供桌面端 UI 与批处理直接序列化调用。
@@ -398,64 +354,40 @@ pub enum ImageModeConfig {
     Sketch(sketch::SketchOpts),
 }
 
-/// 按给定图像模式一键生成毫米刀路。
-pub fn process_image_mode(img: &RasterCanvas, mode: &ImageModeConfig, tr: &TransformOpts) -> Vec<GcodePath> {
-    try_process_image_mode(img, mode, tr).unwrap_or_default()
+/// 从图里算出来的笔画，还是像素坐标：算一次，按不同的坐标系各摆一份。
+#[derive(Clone)]
+pub struct Traced {
+    paths: Vec<SvgPath>,
+    edge: bool,
+    size: (usize, usize),
 }
 
-/// 按给定图像模式生成毫米刀路（波浪图超 80 万点上限时返回错误中止）。
-pub fn try_process_image_mode(img: &RasterCanvas, mode: &ImageModeConfig, tr: &TransformOpts) -> Result<Vec<GcodePath>, Error> {
+impl Traced {
+    /// 摆成毫米刀路。
+    pub fn place(self, tr: &TransformOpts) -> Vec<GcodePath> {
+        if self.edge {
+            edge_tab_to_generator_paths(self.paths, tr)
+        } else {
+            image_tab_to_generator_paths(self.paths, self.size.0, self.size.1, tr)
+        }
+    }
+}
+
+/// 按图像模式算出笔画（波浪图超 80 万点上限时返回错误中止）。`tr` 里的坐标系在这一步用不到。
+pub fn trace_mode(img: &RasterCanvas, mode: &ImageModeConfig, tr: &TransformOpts) -> Result<Traced, Error> {
     // 行距按纸面毫米算，要知道原图一个像素在纸上多大
     let k = paper_k(tr.internal_scale, tr.scale);
-    Ok(match mode {
-        ImageModeConfig::Squiggle(o) => {
-            let mut o = o.clone();
-            o.dpi = tr.dpi;
-            image_tab_to_generator_paths(squiggle::try_squiggle_paths_scaled(img, &o, k)?, img.width, img.height, tr)
-        }
-        ImageModeConfig::Thinning(o) => image_tab_to_generator_paths(thinning::thinning_paths(img, o), img.width, img.height, tr),
-        ImageModeConfig::Edge(o) => edge_tab_to_generator_paths(edge::edge_paths(img, o), tr),
-        ImageModeConfig::Lines(o) => {
-            let mut o = o.clone();
-            o.dpi = tr.dpi;
-            image_tab_to_generator_paths(lines::lines_paths_scaled(img, &o, k), img.width, img.height, tr)
-        }
-        ImageModeConfig::Dot(o) => {
-            let mut o = o.clone();
-            o.dpi = tr.dpi;
-            // 预览和机器打点（`dot_machine_points_mm`）用同一套格子，缩放以这里为准
-            o.scale = tr.scale;
-            o.internal_scale = tr.internal_scale;
-            image_tab_to_generator_paths(dot::dot_preview_paths(img, &o), img.width, img.height, tr)
-        }
-        ImageModeConfig::Sketch(o) => {
-            let mut o = o.clone();
-            o.dpi = tr.dpi;
-            image_tab_to_generator_paths(sketch::sketch_paths_scaled(img, &o, k), img.width, img.height, tr)
-        }
-    })
-}
-
-/// 生成始终处于屏幕正向纸面坐标系 `[0..w_mm, 0..h_mm]`（左上角为原点，X 向右，Y 向下）的预览毫米路径，
-/// 与 `process_image_mode` 的机器坐标系严格解耦，避免用户更改机器轴向后预览画面飞出纸外或颠倒。
-pub fn process_image_preview_paths(img: &RasterCanvas, mode: &ImageModeConfig, dpi: i32, scale: f32, internal_scale: f32) -> Vec<GcodePath> {
-    try_process_image_preview_paths(img, mode, dpi, scale, internal_scale).unwrap_or_default()
-}
-
-/// 同 `process_image_preview_paths`，超 80 万点时返回错误中止。
-pub fn try_process_image_preview_paths(img: &RasterCanvas, mode: &ImageModeConfig, dpi: i32, scale: f32, internal_scale: f32) -> Result<Vec<GcodePath>, Error> {
-    let screen_tr = TransformOpts {
-        dpi,
-        scale,
-        internal_scale,
-        axes: Axes {
-            origin: Origin::LeftUp,
-            swap_xy: false,
-            x_rev: false,
-            y_rev: true,
-        },
+    let dpi = tr.dpi;
+    let paths = match mode {
+        ImageModeConfig::Squiggle(o) => squiggle::try_squiggle_paths_scaled(img, &squiggle::SquiggleOpts { dpi, ..o.clone() }, k)?,
+        ImageModeConfig::Thinning(o) => thinning::thinning_paths(img, o),
+        ImageModeConfig::Edge(o) => edge::edge_paths(img, o),
+        ImageModeConfig::Lines(o) => lines::lines_paths_scaled(img, &lines::LinesOpts { dpi, ..o.clone() }, k),
+        // 预览和机器打点（`dot_machine_points_mm`）用同一套格子，缩放以这里为准
+        ImageModeConfig::Dot(o) => dot::dot_preview_paths(img, &dot::DotOpts { dpi, scale: tr.scale, internal_scale: tr.internal_scale, ..o.clone() }),
+        ImageModeConfig::Sketch(o) => sketch::sketch_paths_scaled(img, &sketch::SketchOpts { dpi, ..o.clone() }, k),
     };
-    try_process_image_mode(img, mode, &screen_tr)
+    Ok(Traced { paths, edge: matches!(mode, ImageModeConfig::Edge(_)), size: (img.width, img.height) })
 }
 
 /// EBB 机器在图像/SVG/DXF 页签下的坐标轴变换（在 `MachineType.Ebb` 分支的 `(x0, y0) -> (-y0, w - x0)`，其中输入为正向纸面 `[0..w, 0..h]` 毫米路径）。
@@ -733,7 +665,8 @@ mod tests {
             slider_noise: 0,
             simplify_slider: 30,
         };
-        let preview = process_image_preview_paths(&canvas, &ImageModeConfig::Edge(edge_opts), 96, 1.0, 1.0);
+        let tr = TransformOpts::default();
+        let preview = trace_mode(&canvas, &ImageModeConfig::Edge(edge_opts), &tr).unwrap().place(&tr);
         assert!(!preview.is_empty(), "1px vertical stroke contour must survive RDP simplification");
 
         // 验证点阵图在 Grbl Stepper / Grbl Laser / Marlin / EBB 四类固件下均输出合法落笔指令
@@ -749,7 +682,7 @@ mod tests {
         let pts = dot::dot_machine_points_mm(
             &canvas,
             &dot_opts,
-            &Axes { origin: Origin::RightDown, swap_xy: false, x_rev: true, y_rev: false },
+            &Axes { origin: bh_svg::Origin::RightDown, swap_xy: false, x_rev: true, y_rev: false },
             false,
         );
         assert!(!pts.is_empty());
@@ -953,7 +886,7 @@ mod tests {
             slider_xstep: 80,
             ..Default::default()
         };
-        let flat_paths = squiggle::try_squiggle_paths(&dark, &flat_opts).unwrap();
+        let flat_paths = squiggle::try_squiggle_paths_scaled(&dark, &flat_opts, 1.0).unwrap();
         assert!(!flat_paths.is_empty());
         for p in &flat_paths {
             let y0 = p.xy[1];
@@ -1028,7 +961,8 @@ mod tests {
             ("波浪", ImageModeConfig::Squiggle(squiggle::SquiggleOpts { lines_per_mm: 2, slider_ymult: 0, ..Default::default() })),
         ];
         for (name, mode) in modes {
-            let paths = try_process_image_preview_paths(&img, &mode, 96, 1.5, 2.0).unwrap();
+            let tr = TransformOpts { dpi: 96, scale: 1.5, internal_scale: 2.0, ..Default::default() };
+            let paths = trace_mode(&img, &mode, &tr).unwrap().place(&tr);
             let ys = flat_rows(&paths);
             assert!(ys.len() > 20, "{name} 行数 {}", ys.len());
             for w in ys.windows(2) {
@@ -1042,7 +976,7 @@ mod tests {
         // 实心图：排线和外框用同一套坐标（像素角为整数）。以前排线在像素序号上，比外框偏左上半个像素、右端短一个像素
         let img = solid(40, 40, |x, y| if (10..30).contains(&x) && (10..30).contains(&y) { 0 } else { 255 });
         for vertical in [false, true] {
-            let paths = lines::lines_paths(&img, &lines::LinesOpts { vertical, ..Default::default() });
+            let paths = lines::lines_paths_scaled(&img, &lines::LinesOpts { vertical, ..Default::default() }, 1.0);
             let (outline, fill): (Vec<_>, Vec<_>) = paths.iter().partition(|p| p.kinds.len() > 2);
             assert_eq!(outline.len(), 1);
             let xs = outline[0].xy.iter().step_by(2).copied();
@@ -1063,7 +997,7 @@ mod tests {
         // 弯曲强度拉满、全黑：每行的波浪不超过半个行距，相邻两行不交叉、也不出图
         let img = solid(200, 60, |_, _| 0);
         let o = squiggle::SquiggleOpts { lines_per_mm: 1, slider_ymult: 100, ..Default::default() };
-        let paths = squiggle::try_squiggle_paths(&img, &o).unwrap();
+        let paths = squiggle::try_squiggle_paths_scaled(&img, &o, 1.0).unwrap();
         let step = mm2px(1.0, 96);
         let mut prev_max = f32::MIN;
         for p in &paths {

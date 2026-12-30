@@ -34,6 +34,8 @@ struct Ocr {
     err: RefCell<String>,
     pick: Cell<Option<(usize, usize)>>,
     text: RefCell<String>,
+    /// 识别出来（或刚复制走）时的文字：和 `text` 不一样就是有没拿走的改动。
+    fresh: RefCell<String>,
     view: Cell<(f32, f32)>,
     /// 点了「停止」或关了窗口：正在认的那次停下。每次识别换一个新的。
     stop: RefCell<Arc<AtomicBool>>,
@@ -253,9 +255,14 @@ impl Ocr {
         board::show(p, w, h);
     }
 
+    fn put_text(&self, t: String) {
+        *self.fresh.borrow_mut() = t.clone();
+        *self.text.borrow_mut() = t;
+    }
+
     fn set_doc(&self, side: usize, d: OcrDoc) {
         if side == 0 {
-            *self.text.borrow_mut() = d.text();
+            self.put_text(d.text());
         }
         self.docs.borrow_mut()[side] = Some(d);
         self.pick.set(None);
@@ -352,6 +359,7 @@ impl Ocr {
         self.err.borrow_mut().clear();
         self.compare.set(both);
         *self.docs.borrow_mut() = [None, None];
+        self.put_text(String::new());
         self.status.borrow_mut().clear();
         app().touch();
         self.paint();
@@ -389,9 +397,6 @@ impl Ocr {
             }
             me.busy.set(false);
             app().touch();
-            if !crate::dlg::is_open(&*me) {
-                return;
-            }
             if crate::dlg::paint_ok(&*me) {
                 me.paint();
             }
@@ -399,7 +404,15 @@ impl Ocr {
     }
 }
 
+/// 改过的文字会没了的操作，先问一句。
+async fn sure(d: &Ocr, msg: &str) -> bool {
+    !d.dirty() || dlg::confirm_with("文字改过了", msg, "继续", "取消", true).await
+}
+
 impl Dialog for Ocr {
+    fn dirty(&self) -> bool {
+        *self.text.borrow() != *self.fresh.borrow()
+    }
     fn repaint(self: Rc<Self>) {
         self.paint();
     }
@@ -474,23 +487,31 @@ impl Dialog for Ocr {
     fn act(self: Rc<Self>, id: &str, v: &str) {
         match id {
             "eng" => self.eng.set(num_or(v, 0.0).clamp(0.0, 2.0) as usize),
-            "run" => self.start(false),
+            "run" | "both" => {
+                let both = id == "both";
+                spawn(async move {
+                    if sure(&self, "重新识别会用新结果换掉下面改过的文字。").await {
+                        self.start(both);
+                    }
+                });
+            }
             "stop" => {
                 self.stop.borrow().store(true, Ordering::Relaxed);
                 *self.status.borrow_mut() = "正在停…".into();
             }
-            "both" => self.start(true),
             "set" => open_settings(),
             "text" => *self.text.borrow_mut() = v.to_string(),
             "copy" => {
                 if clip_set(&self.text.borrow()) {
+                    self.put_text(self.text.borrow().clone());
                     app().toast("文字已复制");
                 }
             }
-            "again" => {
-                dlg::close(&self);
-                open_new();
-            }
+            "again" => spawn(async move {
+                if dlg::quit(self).await {
+                    open_new();
+                }
+            }),
             "hand" => {
                 let Some(mut d) = self.docs.borrow()[0].clone() else { return };
                 // 下面改过的文字按行写回去
@@ -502,14 +523,17 @@ impl Dialog for Ocr {
                             l.chars.clear();
                         }
                     }
-                } else if edited.join("\n").trim() != d.text().trim() {
-                    // 删了行、多了行：没法一行对一行写回，别悄悄丢掉，说一声
-                    app().toast("改过的文字行数和识别出来的对不上，没带过去；到转手写窗口里逐行改");
+                    self.put_text(d.text());
                 }
-                dlg::close(&self);
-                crate::rewrite::open_doc(self.frame.clone(), self.width_mm, self.name.clone(), d);
+                spawn(async move {
+                    // 删了行、多了行：没法一行对一行写回，先问再走
+                    if sure(&self, "改过的文字行数和识别出来的对不上，带不过去，转手写用的还是识别出来的原文。要留着改过的，先点「复制文字」。").await {
+                        dlg::close(&self);
+                        crate::rewrite::open_doc(self.frame.clone(), self.width_mm, self.name.clone(), d);
+                    }
+                });
             }
-            "close" => dlg::close(&self),
+            "close" => dlg::close_top(),
             _ => {}
         }
     }
@@ -592,7 +616,7 @@ pub fn open(gb: Grabbed) {
     spawn(async move {
         let f2 = f.clone();
         let Some(p) = ok(free(move |_| Ok(bh_desk::grab::preview(&f2, 1400))).await) else { return };
-        let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&p.rgba, p.w, p.h));
+        let img = crate::dlg::rgba(&p.rgba, p.w, p.h);
         let eng = match call(|s| Ok(oc::settings(s).engine)).await {
             Ok(Engine::Local) => 1,
             _ => 0,
@@ -610,7 +634,8 @@ pub fn open(gb: Grabbed) {
             status: RefCell::new(String::new()),
             err: RefCell::new(String::new()),
             pick: Cell::new(None),
-            text: RefCell::new(String::new()),
+            text: RefCell::default(),
+            fresh: RefCell::default(),
             view: Cell::new((924.0, 400.0)),
             stop: RefCell::default(),
         }));

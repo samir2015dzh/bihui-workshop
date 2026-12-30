@@ -178,9 +178,18 @@ fn save_extra(inner: &crate::AppInner, key: &str, v: Value) -> Result<(), String
 /// 路径统计，预计用时按当前档位算，加减速也算进去。
 pub fn stats(paths: &[GcodePath], p: &MachineProfileConfig) -> PathStats {
     let e = effective(p);
-    let mut s = crate::compute_stats(paths, e.settings.feed_rate, e.settings.jog_speed);
-    s.est_seconds = seconds(paths, &e, Tempo::of(p).ratio()).round() as i64;
-    s
+    let count = || crate::compute_stats(paths, e.settings.feed_rate, e.settings.jog_speed);
+    let time = || seconds(paths, &e, Tempo::of(p).ratio()).round() as i64;
+    // 笔画多时两样同时算
+    let (s, est_seconds) = if paths.len() > 5000 {
+        std::thread::scope(|sc| {
+            let t = sc.spawn(time);
+            (count(), t.join().expect("估时出错"))
+        })
+    } else {
+        (count(), time())
+    };
+    PathStats { est_seconds, ..s }
 }
 
 /// 从静止走 `d` 毫米再停下。
@@ -273,7 +282,7 @@ fn seconds(paths: &[GcodePath], e: &MachineProfileConfig, r: Ratio) -> f64 {
                 continue;
             }
             let Some(from) = last.replace(at) else { continue };
-            let d = (at[0] - from[0]).hypot(at[1] - from[1]);
+            let d = crate::dist(at[0] - from[0], at[1] - from[1]);
             if d < 1e-6 {
                 continue;
             }

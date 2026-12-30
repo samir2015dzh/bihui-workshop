@@ -29,20 +29,11 @@ impl NotePages {
         let Some(p) = self.pages_px.get(page) else {
             return Vec::new();
         };
-        if ebb {
-            canvas.to_machine_mm_ebb(pi.page_width, pi.page_height, p.clone())
-        } else {
-            canvas.to_machine_mm(pi.page_width, pi.page_height, p.clone())
-        }
-    }
-
-    /// 全部页交给 G-code 生成器的路径（对应 `NoteTab.getExportGcodeGenerator`）。
-    pub fn all_machine_paths(&self, pi: &PageInfo, canvas: &Canvas) -> Vec<Vec<Path>> {
-        self.all_machine_paths_for(pi, canvas, false)
+        canvas.to_machine_mm(pi.page_width, pi.page_height, p.clone(), ebb)
     }
 
     pub fn all_machine_paths_for(&self, pi: &PageInfo, canvas: &Canvas, ebb: bool) -> Vec<Vec<Path>> {
-        (0..self.pages_px.len()).map(|i| self.machine_paths_for(i, pi, canvas, ebb)).collect()
+        crate::par_map(self.pages_px.len(), |i| self.machine_paths_for(i, pi, canvas, ebb))
     }
 }
 

@@ -14,17 +14,15 @@ use bh_gfont::shp::{gfont_to_shp, inspect_shp, shp_to_gfont, ShpExportOptions, S
 use bh_image::pdf::render_pdf_page;
 use bh_image::table_detect::{detect_table_from_bytes, CellMergeRange};
 use bh_image::otsu_threshold_slider;
-use bh_layout::grid::{layout_grid_all_with_row_offsets, prepare_grid_content};
 use bh_layout::layout::Ctx;
-use bh_layout::note::{default_note_page_info, layout_note_all};
-use bh_layout::page::{page_paths, page_paths_ebb};
+use bh_layout::page::page_paths_for;
 use bh_layout::textbox::TextBox;
 use bh_layout::word::{
     ParagraphIndent, WordDoc, WordLineAlign, WordPageGeomMm, WordSelectionStyle,
 };
-use bh_layout::{FontLib, Rngs};
+use bh_layout::{par_map, FontLib, Rngs};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::porting_ext::{
     build_stream_trace_segs_with_ctx, collect_gcode_files_recursive, parse_page_ranges,
@@ -34,7 +32,7 @@ use crate::serial_mgr::{now_ms, TelemetrySnapshot};
 use crate::{
     build_active_page_gcode, build_gcode_params, build_init_state_resp,
     current_stream_trace_ctx, ensure_latest_machine_paths, merged_word_papers, mm2px,
-    paths_to_polylines, px2mm, render_excel_snapshot,
+    mm_polys, polylines, px2mm, render_excel_snapshot,
     render_excel_snapshot_with_focus, ApiOpenSyncEvent, ExcelCanvasSnapshot,
     ExportProgressSnapshot, InitStateResp, MediaInfoResp, MultiPagePreviewResp,
     SharedState,
@@ -120,10 +118,7 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
             let shift_y = if stats.bbox_mm[1] < 0.0 { -stats.bbox_mm[1] + 5.0 } else { 0.0 };
             let pw = (stats.bbox_mm[2] + shift_x).max(210.0);
             let ph = (stats.bbox_mm[3] + shift_y).max(297.0);
-            let polylines: Vec<Vec<[f32; 2]>> = paths_to_polylines(&paths)
-                .into_iter()
-                .map(|seg| seg.into_iter().map(|[x, y]| [x + shift_x, y + shift_y]).collect())
-                .collect();
+            let polylines: Vec<Vec<[f32; 2]>> = polylines(&paths, |[x, y]| [x + shift_x, y + shift_y]);
             inner.external_gcode = Some((req.path.clone(), raw));
             inner.last_dot_points = None;
             inner.last_guide_polylines_mm.clear();
@@ -136,14 +131,10 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
             doc.active_tab = req.active_tab;
             doc.bump_revision();
             inner.pending_api_open = Some(ApiOpenSyncEvent {
-                word: None,
-                skipped_types: Vec::new(),
-                missing_fonts: Vec::new(),
                 tab_index: req.active_tab,
                 path: req.path.clone(),
                 process: req.process,
-                text_content: None,
-                media_info: None,
+                ..Default::default()
             });
             return Ok(());
         }
@@ -156,14 +147,11 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
                 doc.active_tab = req.active_tab;
                 doc.bump_revision();
                 inner.pending_api_open = Some(ApiOpenSyncEvent {
-                    word: None,
-                    skipped_types: Vec::new(),
-                    missing_fonts: Vec::new(),
                     tab_index: req.active_tab,
                     path: req.path.clone(),
                     process: req.process,
                     text_content: Some(txt),
-                    media_info: None,
+                    ..Default::default()
                 });
                 Ok(())
             }
@@ -188,39 +176,21 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
                     let is_ebb = inner.profile.machine.kind == Some(MachineType::Ebb);
                     let all_machine = wdoc.all_machine_paths_for(&out_canvas, is_ebb);
                     let n_pages = wdoc.page_count().max(1);
-                    let pages_preview_mm: Vec<Vec<Vec<[f32; 2]>>> = (0..n_pages)
-                        .map(|i| {
-                            paths_to_polylines(&wdoc.page_paths_px(i))
-                                .into_iter()
-                                .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                                .collect()
-                        })
-                        .collect();
+                    let pages_preview_mm: Vec<Vec<Vec<[f32; 2]>>> = par_map(n_pages, |i| mm_polys(&wdoc.page_paths_px(i), dpi));
                     let pw = wdoc.page_info.page_width;
                     let ph = wdoc.page_info.page_height;
-                    inner.last_pages_machine = if all_machine.is_empty() { vec![Vec::new()] } else { all_machine };
-                    inner.last_pages_preview_mm = pages_preview_mm;
-                    inner.last_page_size_mm = (pw, ph);
-                    inner.last_transform_size_mm = (pw, ph);
-                    inner.last_ext_shift = (0.0, 0.0);
-                    inner.last_active_frontend_mode = 1;
-                    inner.external_gcode = None;
-                    inner.last_dot_points = None;
-                    inner.last_guide_polylines_mm.clear();
-                    inner.last_sort_paths = false;
+                    inner.set_pages(1, all_machine, pages_preview_mm, (pw, ph), (pw, ph));
                     inner.word_doc = Some(wdoc);
                     inner.word_key = None;
                     doc.active_tab = 1;
                     doc.bump_revision();
                     inner.pending_api_open = Some(ApiOpenSyncEvent {
                         word: Some(Box::new(word)),
-                        skipped_types: Vec::new(),
-                        missing_fonts: Vec::new(),
                         tab_index: 1,
                         path: req.path.clone(),
                         process: req.process,
                         text_content: Some(txt),
-                        media_info: None,
+                        ..Default::default()
                     });
                     Ok(())
                 } else {
@@ -229,14 +199,11 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
                     doc.active_tab = 1;
                     doc.bump_revision();
                     inner.pending_api_open = Some(ApiOpenSyncEvent {
-                        word: None,
-                        skipped_types: Vec::new(),
-                        missing_fonts: Vec::new(),
                         tab_index: 1,
                         path: req.path.clone(),
                         process: req.process,
                         text_content: Some(txt),
-                        media_info: None,
+                        ..Default::default()
                     });
                     Ok(())
                 }
@@ -314,14 +281,12 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
                 doc.active_tab = 2;
                 doc.bump_revision();
                 inner.pending_api_open = Some(ApiOpenSyncEvent {
-                    word: None,
                     skipped_types: skipped,
                     missing_fonts,
                     tab_index: 2,
                     path: req.path.clone(),
                     process: req.process,
-                    text_content: None,
-                    media_info: None,
+                    ..Default::default()
                 });
                 Ok(())
             }
@@ -333,14 +298,11 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
                 doc.active_tab = req.active_tab;
                 doc.bump_revision();
                 inner.pending_api_open = Some(ApiOpenSyncEvent {
-                    word: None,
-                    skipped_types: Vec::new(),
-                    missing_fonts: Vec::new(),
                     tab_index: req.active_tab,
                     path: req.path.clone(),
                     process: req.process,
-                    text_content: None,
                     media_info: Some(media_resp),
+                    ..Default::default()
                 });
                 Ok(())
             }
@@ -349,14 +311,10 @@ pub fn build_api_external_open_handler(shared: &SharedState) -> bh_api::External
                 doc.active_tab = req.active_tab;
                 doc.bump_revision();
                 inner.pending_api_open = Some(ApiOpenSyncEvent {
-                    word: None,
-                    skipped_types: Vec::new(),
-                    missing_fonts: Vec::new(),
                     tab_index: req.active_tab,
                     path: req.path.clone(),
                     process: req.process,
-                    text_content: None,
-                    media_info: None,
+                    ..Default::default()
                 });
                 Ok(())
             }
@@ -834,7 +792,7 @@ pub fn excel_set_element_fonts(
             return Err("元素不存在".into());
         }
         let target = doc.template.items[id].clone();
-        if target.extra.get("locked").and_then(Value::as_bool).unwrap_or(false) {
+        if crate::multi::locked(&target) {
             return Err("该元素已锁定，请先解锁".into());
         }
         let dpi = doc.dpi();
@@ -1229,6 +1187,9 @@ pub enum WordEditAction {
     DeleteRange {
         start: usize,
         end: usize,
+        /// 没有选区、按 Delete 删光标后面的一个字：撤销回来不要选中它。
+        #[serde(default)]
+        next: bool,
     },
     SetRangeFont {
         start: usize,
@@ -1363,7 +1324,8 @@ pub fn word_apply_action(
     let was = match &action {
         WordEditAction::InsertText { pos, sel_start, sel_end, .. } | WordEditAction::InsertFormatted { pos, sel_start, sel_end, .. } => Some((*pos, *sel_start, *sel_end)),
         WordEditAction::Backspace { cursor, sel_start, sel_end } => Some((*cursor, *sel_start, *sel_end)),
-        WordEditAction::DeleteRange { start, end } => Some((*end, *start, *end)),
+        WordEditAction::DeleteRange { start, next: true, .. } => Some((*start, *start, *start)),
+        WordEditAction::DeleteRange { start, end, .. } => Some((*end, *start, *end)),
         WordEditAction::SetRangeFont { start, end, cursor, .. }
         | WordEditAction::SetRangeSize { start, end, cursor, .. }
         | WordEditAction::SetRangeCharSpace { start, end, cursor, .. }
@@ -1468,7 +1430,7 @@ pub fn word_apply_action(
             sel_end = cursor;
             active_page = wdoc.page_of_char(cursor.saturating_sub(1));
         }
-        WordEditAction::DeleteRange { start, end } => {
+        WordEditAction::DeleteRange { start, end, .. } => {
             let s = whole(wdoc, start, false);
             let e = whole(wdoc, end, true);
             wdoc.delete_range(&mut ctx, s, e);
@@ -1619,14 +1581,7 @@ pub fn word_apply_action(
     let (all_machine, pages_polylines_mm) = if same {
         (std::mem::take(&mut inner.last_pages_machine), inner.last_pages_preview_mm.clone())
     } else {
-        let polys: Vec<Vec<Vec<[f32; 2]>>> = (0..n_pages)
-            .map(|i| {
-                paths_to_polylines(&wdoc.page_paths_px(i))
-                    .into_iter()
-                    .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                    .collect()
-            })
-            .collect();
+        let polys: Vec<Vec<Vec<[f32; 2]>>> = par_map(n_pages, |i| mm_polys(&wdoc.page_paths_px(i), dpi));
         (wdoc.all_machine_paths_for(&out_canvas, is_ebb), polys)
     };
     let pw = wdoc.page_info.page_width;
@@ -1734,17 +1689,6 @@ pub fn word_manage_paper(
             } else {
                 custom.push(paper);
             }
-            let vals: Vec<Value> = custom
-                .iter()
-                .filter_map(|p| serde_json::to_value(p).ok())
-                .chain(unreadable.iter().cloned())
-                .collect();
-            inner.profile.word_data.page_infos = Some(vals);
-            if let Some(dir) = &inner.config_dir {
-                let mname = inner.profile.machine.name.as_deref().unwrap_or("");
-                dir.save_machine_file(mname, "WordData.json", &inner.profile.word_data)
-                    .map_err(|e| e.to_string())?;
-            }
         }
         WordPaperOp::Delete { name } => {
             let trimmed = name.trim();
@@ -1756,18 +1700,18 @@ pub fn word_manage_paper(
                 return Err("内置纸张预设不能删除".into());
             }
             custom.retain(|p| p.name.as_deref() != Some(trimmed));
-            let vals: Vec<Value> = custom
-                .iter()
-                .filter_map(|p| serde_json::to_value(p).ok())
-                .chain(unreadable.iter().cloned())
-                .collect();
-            inner.profile.word_data.page_infos = Some(vals);
-            if let Some(dir) = &inner.config_dir {
-                let mname = inner.profile.machine.name.as_deref().unwrap_or("");
-                dir.save_machine_file(mname, "WordData.json", &inner.profile.word_data)
-                    .map_err(|e| e.to_string())?;
-            }
         }
+    }
+    let vals: Vec<Value> = custom
+        .iter()
+        .filter_map(|p| serde_json::to_value(p).ok())
+        .chain(unreadable)
+        .collect();
+    inner.profile.word_data.page_infos = Some(vals);
+    if let Some(dir) = &inner.config_dir {
+        let mname = inner.profile.machine.name.as_deref().unwrap_or("");
+        dir.save_machine_file(mname, "WordData.json", &inner.profile.word_data)
+            .map_err(|e| e.to_string())?;
     }
     Ok(merged_word_papers(&inner.profile, &d))
 }
@@ -2001,83 +1945,37 @@ pub fn reroll_copy_pages(
     seed: i64,
     is_jpg: bool,
 ) -> Result<RerolledPages, String> {
-    let RerollSrc { mode, ref profile, ref d, ref note_req, ref grid_req, ref wdoc_copy, ref base_machine, ref base_preview, out_angle, ref template_items, template_origin } = *src;
-    let (profile, d) = (profile.clone(), d.clone());
-    let (note_req, grid_req, wdoc_copy) = (note_req.clone(), grid_req.clone(), wdoc_copy.clone());
-    let (base_machine, base_preview) = (base_machine.clone(), base_preview.clone());
-    let template_items = template_items.clone();
+    let RerollSrc { mode, profile, d, note_req, grid_req, wdoc_copy, base_machine, base_preview, out_angle, template_items: items, template_origin } = src;
+    let base = || Ok((base_machine.clone(), base_preview.clone()));
 
     let mut doc = state.doc.lock().map_err(|_| "文档锁异常")?;
     let Some(eng) = doc.engine.as_mut() else {
-        return Ok((base_machine, base_preview));
+        return base();
     };
     let dpi = eng.canvas.dpi;
     let is_ebb = profile.machine.kind == Some(MachineType::Ebb);
     // 表格页（2）用自己的 eng.canvas 角度；笔记/文字/格子用底栏旋转记下的输出角度
     let mut canvas = eng.canvas.clone();
-    canvas.angle = out_angle;
+    canvas.angle = *out_angle;
 
-    match mode {
-        0 if note_req.is_some() => {
-            let req = note_req.unwrap();
-            let mut pi = default_note_page_info(&d);
-            pi.page_width = req.page_width_mm.max(30.0);
-            pi.page_height = req.page_height_mm.max(30.0);
-            pi.left_gap = req.left_gap_mm.max(0.0);
-            pi.right_gap = req.right_gap_mm.max(0.0);
-            pi.top_gap = req.top_gap_mm.max(0.0);
-            pi.bottom_gap = req.bottom_gap_mm.max(0.0);
-            pi.line_num = req.line_num.max(1);
-            pi.font_size = req.font_size_pct.clamp(5.0, 500.0);
-            pi.space = req.space_mm;
-            let fonts = if req.fonts.is_empty() {
-                eng.fonts.file_names().next().into_iter().collect()
-            } else {
-                eng.fonts.resolve_missing(&req.fonts)
-            };
-            pi.font_chance = Some(if req.chances.len() == fonts.len() {
-                req.chances.iter().map(|&c| c.clamp(0, 1000)).collect()
-            } else {
-                vec![20; fonts.len().max(1)]
-            });
-            pi.font_path = Some(fonts);
-            let fmt = WordContentFormat {
-                // 和第 1 份（render_note_tab / render_grid_tab）同样的参数，只有随机种子不同
-                charset: profile.word_format.charset.clone().or_else(|| Some("GBK".into())),
-                auto_gp: req.auto_gp,
-                gp_num: req.gp_num.max(0),
-                first_line_align: Some(req.first_line_align),
-                extra: Map::new(),
-            };
-            let mut rng = Rngs::with_seed(seed);
-            let pages = {
-                let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng, fs: &eng.fs, dpi };
-                layout_note_all(&mut ctx, &req.text, &pi, &fmt)
-            };
+    match *mode {
+        0 if let Some(req) = note_req => {
+            let (pi, pages) = req.lay(eng, d, &profile.word_format.charset, seed);
             let mp = if pages.page_count() == 0 {
                 vec![Vec::new()]
             } else {
                 pages.all_machine_paths_for(&pi, &canvas, is_ebb)
             };
             let prev = if is_jpg {
-                pages
-                    .pages_px
-                    .iter()
-                    .map(|p| {
-                        paths_to_polylines(p)
-                            .into_iter()
-                            .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                            .collect()
-                    })
-                    .collect()
+                par_map(pages.pages_px.len(), |i| mm_polys(&pages.pages_px[i], dpi))
             } else {
                 Vec::new()
             };
             Ok((mp, prev))
         }
-        1 if wdoc_copy.is_some() => {
+        1 if let Some(wdoc) = wdoc_copy => {
             // 对克隆副本执行重摇排版，绝不污染用户正在编辑的 `inner.word_doc`
-            let mut wdoc = wdoc_copy.unwrap();
+            let mut wdoc = wdoc.clone();
             let mut rng = Rngs::with_seed(seed);
             {
                 let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng, fs: &eng.fs, dpi };
@@ -2086,135 +1984,43 @@ pub fn reroll_copy_pages(
             let mp = wdoc.all_machine_paths_for(&canvas, is_ebb);
             let n_pages = wdoc.page_count().max(1);
             let prev = if is_jpg {
-                (0..n_pages)
-                    .map(|i| {
-                        paths_to_polylines(&wdoc.page_paths_px(i))
-                            .into_iter()
-                            .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                            .collect()
-                    })
-                    .collect()
+                par_map(n_pages, |i| mm_polys(&wdoc.page_paths_px(i), dpi))
             } else {
                 Vec::new()
             };
             Ok((mp, prev))
         }
         2 => {
-            let items = template_items;
             let mut c_full = eng.canvas.clone();
-            c_full.origin_offset = template_origin;
+            c_full.origin_offset = *template_origin;
             let mut rng = Rngs::with_seed(seed);
-            let mp = if is_ebb {
-                page_paths_ebb(&items, &mut eng.fonts, &mut rng, &eng.fs, &c_full, &d).unwrap_or_default()
-            } else {
-                page_paths(&items, &mut eng.fonts, &mut rng, &eng.fs, &c_full, &d).unwrap_or_default()
-            };
+            let mp = page_paths_for(items, &mut eng.fonts, &mut rng, &eng.fs, &c_full, d, is_ebb).unwrap_or_default();
             let prev = if is_jpg {
                 let mut rng2 = Rngs::with_seed(seed);
                 let mut polys = Vec::new();
-                for el in &items {
-                    let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng2, fs: &eng.fs, dpi };
-                    let placed = match el.kind() {
-                        ElementKind::Text => bh_layout::page::load_text(&mut ctx, el, &d).ok(),
-                        ElementKind::Vector => Some(bh_layout::page::load_vector(&ctx, el)),
-                        ElementKind::Flow => Some(bh_layout::page::load_flow(&mut ctx, el)),
-                        ElementKind::Formula => Some(bh_layout::page::load_formula(&mut ctx, el)),
-                        ElementKind::Sheet => bh_layout::sheet::load_sheet(&mut ctx, el, &d).ok().map(|paths| bh_layout::page::Placed {
-                            x: el.x as f32,
-                            y: el.y as f32,
-                            rotation: el.rotation.unwrap_or(0.0) as f32,
-                            paths,
-                        }),
-                        ElementKind::Other(_) => None,
-                    };
-                    if let Some(p) = placed {
-                        for seg in paths_to_polylines(&p.world_paths()) {
-                            polys.push(seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect());
-                        }
-                    }
-                }
+                let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng2, fs: &eng.fs, dpi };
+                bh_layout::page::load_page(&mut ctx, items, d, |_, laid| polys.extend(laid.map(|(p, _)| mm_polys(&p, dpi)).unwrap_or_default()));
                 vec![polys]
             } else {
                 Vec::new()
             };
             Ok((vec![mp], prev))
         }
-        3 if grid_req.is_some() => {
-            let req = grid_req.unwrap();
-            let mut pi = PageInfo::defaults(&d);
-            pi.font_size = req.font_size_pct.clamp(5.0, 500.0);
-            let fonts = if req.fonts.is_empty() {
-                eng.fonts.file_names().next().into_iter().collect()
-            } else {
-                eng.fonts.resolve_missing(&req.fonts)
-            };
-            pi.font_chance = Some(if req.chances.len() == fonts.len() {
-                req.chances.iter().map(|&c| c.clamp(0, 1000)).collect()
-            } else {
-                vec![20; fonts.len().max(1)]
-            });
-            pi.font_path = Some(fonts);
-            let tpl = GridTemplate {
-                a: Some("当前方格".into()),
-                b: req.width_mm.max(20.0),
-                c: req.height_mm.max(20.0),
-                d: req.row_gap_mm.max(0.0),
-                e: req.col_gap_mm.max(0.0),
-                f: req.cols.max(1),
-                g: req.rows.max(1),
-                h: Some(pi),
-                i: false,
-                extra: Map::new(),
-            };
-            let fmt = WordContentFormat {
-                // 和第 1 份（render_note_tab / render_grid_tab）同样的参数，只有随机种子不同
-                charset: profile.word_format.charset.clone().or_else(|| Some("GBK".into())),
-                auto_gp: req.auto_gp,
-                gp_num: req.gp_num.max(0),
-                first_line_align: Some(req.first_line_align),
-                extra: Map::new(),
-            };
-            let cleaned = if req.auto_gp {
-                req.text
-                    .replace('\r', "")
-                    .split('\n')
-                    .map(|l| l.trim_start_matches(|c: char| (c as u32) <= (' ' as u32) || c == '\u{3000}'))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                req.text.replace('\r', "")
-            };
-            let (prepared, mut lo) = prepare_grid_content(&cleaned, &fmt, tpl.f);
-            for (&start_off, &val) in &req.custom_start_offsets {
-                lo.insert(start_off, val);
-            }
-            let mut rng = Rngs::with_seed(seed);
-            let gpages = {
-                let mut ctx = Ctx { fonts: &mut eng.fonts, rng: &mut rng, fs: &eng.fs, dpi };
-                layout_grid_all_with_row_offsets(&mut ctx, &prepared, &tpl, &lo, &req.custom_line_offsets, &d)
-            };
+        3 if let Some(req) = grid_req => {
+            let (tpl, gpages) = req.lay(eng, d, &profile.word_format.charset, seed);
             let mp = if gpages.page_count() == 0 {
                 vec![Vec::new()]
             } else {
                 gpages.all_machine_paths_for(&tpl, &canvas, is_ebb)
             };
             let prev = if is_jpg {
-                gpages
-                    .pages_px
-                    .iter()
-                    .map(|p| {
-                        paths_to_polylines(p)
-                            .into_iter()
-                            .map(|seg| seg.into_iter().map(|[x, y]| [px2mm(x, dpi), px2mm(y, dpi)]).collect())
-                            .collect()
-                    })
-                    .collect()
+                par_map(gpages.pages_px.len(), |i| mm_polys(&gpages.pages_px[i], dpi))
             } else {
                 Vec::new()
             };
             Ok((mp, prev))
         }
-        _ => Ok((base_machine, base_preview)),
+        _ => base(),
     }
 }
 
@@ -2798,6 +2604,10 @@ pub fn import_settings_zip(
 ) -> Result<InitStateResp, String> {
     crate::ensure_machine_idle(state, "导入软件设置")?;
     crate::ocr::pin_consent(state)?;
+    // 还没用过线稿、识图的，先把各台机器里的旧设置搬进共用文件；导入以后再搬，当前机器的已经被包里的盖掉了
+    for key in [crate::common::OCR, crate::common::LINEART] {
+        crate::common::get(state, key)?;
+    }
     let mut inner = state.inner.lock().map_err(|_| "状态锁异常")?;
     let cdir = inner
         .config_dir

@@ -104,9 +104,6 @@ impl PathView {
         self.busy.set(false);
         if changed && !self.dead.get() {
             self.rebuild();
-            if !crate::dlg::is_open(&*self) {
-                return;
-            }
             if crate::dlg::paint_ok(&*self) {
                 self.paint();
             }

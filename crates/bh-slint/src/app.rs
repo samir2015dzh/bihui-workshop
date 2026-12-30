@@ -115,8 +115,15 @@ impl St {
     pub fn text_step(&mut self, note: bool, undo: bool) -> Option<usize> {
         let h = &mut self.text_hist[usize::from(!note)];
         let s = if undo { h.undo() } else { h.redo() }?;
-        let (gone, back, from, to) = if undo { (&s.new, &s.old, &s.after, &s.before) } else { (&s.old, &s.new, &s.before, &s.after) };
         let p = if note { &mut self.note } else { &mut self.gridp };
+        if !note {
+            // 这一步以后单独调过的逐行微调：记下来，重做（撤销）回到这儿时还在
+            let now = if undo { &mut s.after } else { &mut s.before };
+            for (v, k) in now.iter_mut().zip(TEXT_SIDE).take(2) {
+                *v = p.get(k).cloned().unwrap_or_default();
+            }
+        }
+        let (gone, back, from, to) = if undo { (&s.new, &s.old, &s.after, &s.before) } else { (&s.old, &s.new, &s.before, &s.after) };
         let mut t: Vec<char> = p.s("text").chars().collect();
         t.splice(s.at..(s.at + gone.len()).min(t.len()), back.iter().copied());
         let cur = t[..s.at + back.len()].iter().map(|c| c.len_utf8()).sum();
@@ -1517,8 +1524,12 @@ impl App {
             let st = self.st.borrow();
             st.rev != st.saved_rev
         };
+        let open: Vec<_> = self.dlgs.borrow().iter().map(|l| l.d.clone()).collect();
+        open.into_iter().for_each(|d| d.leaving());
         let a = self.clone();
         let work = async move {
+            // 先来先做：这一句回来，上面窗口里要存的就都写完了
+            let _ = call(|_| Ok(())).await;
             if changed {
                 if let Err(e) = call(bh_desk::excel_autosave_tick).await {
                     bh_desk::errlog::log("退出", &format!("退出前自动备份失败：{e}"));
@@ -2833,7 +2844,7 @@ fn word_op(cmd: &str) -> Option<(Value, bool)> {
         "all" => go(total, 0, total),
         "undo" | "redo" => return Some((json!({"op": cmd}), false)),
         "del" if s < e => json!({"op":"deleteRange","start":s,"end":e}),
-        "del-next" => json!({"op":"deleteRange","start":cur,"end":cur + 1}),
+        "del-next" => json!({"op":"deleteRange","start":cur,"end":cur + 1,"next":true}),
         "back" => json!({"op":"backspace","cursor":cur,"selStart":s,"selEnd":e}),
         _ => {
             let to = cmd.trim_end_matches('+');
